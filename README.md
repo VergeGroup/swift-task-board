@@ -19,7 +19,9 @@ let episode = TaskGraph<String, String> {
 
 ![Two agents have finished the uploads. The board is waiting for a person to review the notes.](Examples/TaskGraphBoard/Images/LiveAgents.png)
 
-Try it in [TaskGraphBoard](Examples/TaskGraphBoard). Open the example's `Package.swift` in Xcode and choose **Live agents** in the [BoardView preview](Examples/TaskGraphBoard/Sources/TaskGraphBoard/Views/BoardView.swift). After the uploads finish, select **Complete Task** on the review. One agent takes the publication task while the other waits. The example simulates the work locally.
+For a quick demo, open [TaskBoardPreview.swift](Sources/TaskBoard/TaskBoardPreview.swift) in the root package's Xcode Canvas. Click **Complete** to finish the review and **Reset** to run it again.
+
+For the full editor, try [TaskGraphBoard](Examples/TaskGraphBoard). Open the example's `Package.swift` in Xcode and choose **Live agents** in the [BoardView preview](Examples/TaskGraphBoard/Sources/TaskGraphBoard/Views/BoardView.swift). After the uploads finish, select **Complete Task** on the review. One agent takes the publication task while the other waits. The example simulates the work locally.
 
 ## Installation
 
