@@ -1,0 +1,67 @@
+# Moving a feature from ConcurrencyTaskManager
+
+Keep your current `swift-concurrency-task-manager` version. Add [Swift Task Board](../../README.md#installation) alongside it. Existing files can keep `import ConcurrencyTaskManager`. The new package supplies `TaskGraph` and `TaskBoard`, so replacing just the package URL would break existing imports.
+
+This [example package](Package.swift) uses both libraries in the same target. It is the only package here that depends on the manager. The example uses the common API of 3.5.0, 4.0.0 and 4.0.1. Keep older clients on their current API while introducing the board. In particular, 3.1.2 has no `waitForAll()`. For those clients, switch at a clean launch before submitting work, or wait for actual operation completion in the app.
+
+## Switch one feature
+
+[UploadQueue](Sources/TaskManagerMigration/UploadQueue.swift) owns all submissions for one feature. It moves independent uploads to a single board worker. Uploads accepted by the old manager can run concurrently. New uploads can queue during the transition and start only after **all** old operations return.
+
+```swift
+let uploads = UploadQueue(manager: existingUploadManager) { file in
+  try await client.upload(file)
+}
+let previous = try await uploads.submit("cover.png")
+
+let handoff = await uploads.moveToBoard()
+let next = try await uploads.submit("audio.m4a")
+let worker = Task { await uploads.run() }
+let board = await handoff.value
+
+// Existing callers can still read their original result.
+if case .legacy(let task) = previous {
+  print(await task.result)
+}
+// New callers observe the node on this board.
+if case .queued(let id) = next {
+  for await graph in await board.snapshots() {
+    guard let node = graph[id] else { break }
+    switch node.status {
+    case .pending, .running: continue
+    case .failed, .completed: print(node.status)
+    }
+    break
+  }
+}
+
+// At feature shutdown, stop the worker before handing off or restoring.
+worker.cancel()
+await worker.value
+```
+
+1. Give the queue the **same manager** that accepted earlier uploads. Route all producers through this owner, including retries. If the manager is shared, account for unrelated operations too. A long-lived operation can keep the transition waiting indefinitely.
+2. Call `moveToBoard()` from the feature owner. The actor changes the destination before it can accept another submission. Repeated calls share the same transition. The old manager waits for a snapshot of registrations. Calling this wait from an old operation would make it wait for itself.
+3. Keep the old handles for results and errors. A zero count can still leave cancellation cleanup in progress. `waitForAll()` includes this cleanup and tells you when work has ended. Decide how to handle failures before starting any work that requires an earlier success.
+4. Own one `run()` task for the feature. Cancelling it during the transition leaves new work pending. Await its exit before starting another run. Remove the old dependency once the last feature and any transitive clients no longer need it.
+
+## Check each call site
+
+| Existing behavior | What to check when moving it |
+| --- | --- |
+| `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Filter snapshots by key **and status** because completed nodes remain. Use a Codable domain key for persistence. |
+| `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per agent run. A single worker gives no FIFO guarantee. |
+| `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. Use dependencies only when successors require success. A failed prerequisite blocks them until a successful retry or an explicit edit. |
+| `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Keep latest-request behavior on the manager until the app owns cancellation and stale-result checks. Board removal skips a node and can unblock successors. Releasing a claim does not stop a worker. |
+| `.discardIfBusy` (formerly `.dropIfBusy`) | Keep the manager's atomic admission decision or implement it in a single owner. Reading a snapshot and then inserting can race. A claim protects one node, so duplicate insertions can both run. |
+| Typed task handles, custom modes and `@LocalTask` | Keep the manager for callers relying on those contracts. Agents record an outcome on the graph. The app owns worker lifetime and any typed result storage. |
+
+## Recovery
+
+The switch is one-way for this queue. To pause, cancel and await the worker. Keep the same board and run it again to resume. Before rolling a feature back to the old manager, stop submissions and all workers, then reconcile unfinished nodes against durable application records. Replaying every upload can repeat external effects.
+
+The released manager has no serializable task queue. In-flight closures cannot become board checkpoints. This example routes each submission once in a live process. For crash recovery, [persist the graph](../../README.md#save-and-restore) and use stable operation IDs with an idempotent service. Retain any existing app-owned queue until its records are reconciled.
+
+## Run the checks
+
+On macOS, run `swift test --package-path Examples/TaskManagerMigration --disable-automatic-resolution` from the repository root. The lockfile pins 4.0.1. [CI](../../.github/workflows/ci.yml) also resolves 4.0.0 and 3.5.0 and runs the same [tests](Tests/TaskManagerMigrationTests/MigrationTests.swift) against each version.

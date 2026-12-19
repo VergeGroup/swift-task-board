@@ -44,6 +44,10 @@ Add the products to your target's dependencies.
 | [TaskGraph](Sources/TaskGraph) | Build, edit, inspect and serialize a graph. This product works independently. |
 | [TaskBoard](Sources/TaskBoard) | Share one graph through an actor, watch snapshots and run agents with bounded concurrency. |
 
+### Migrating from ConcurrencyTaskManager
+
+Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Review cancellation and failure handling first. A graph dependency requires success, while `.waitForExisting` also proceeds after a failure.
+
 ## Run an agent and finish a review
 
 Continue the example above in an asynchronous context. The worker below simulates each operation by printing its name. Replace the print with your own throwing asynchronous operation.

@@ -1,0 +1,15 @@
+{
+  "originHash" : "2441acac1687ec68d8dbcc6987f35de9faaf79ea84f9f83a2e5880a871fc13c4",
+  "pins" : [
+    {
+      "identity" : "swift-concurrency-task-manager",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/VergeGroup/swift-concurrency-task-manager.git",
+      "state" : {
+        "revision" : "c08e8d6743f60e61c0257eaf0ddf385508bc9ccc",
+        "version" : "4.0.1"
+      }
+    }
+  ],
+  "version" : 3
+}
