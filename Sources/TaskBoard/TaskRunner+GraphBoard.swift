@@ -3,7 +3,7 @@ import TaskGraph
 /// The execution of a single task on a board.
 ///
 /// Use ``save(_:)`` to update the task's payload while retaining the claim.
-/// Returning normally from the agent's operation completes the task.
+/// Returning normally from the runner's operation completes the task.
 public struct TaskContext<Key: Sendable, Work: Sendable>: Sendable {
   public let claim: TaskClaim
   fileprivate let board: GraphBoard<Key, Work>
@@ -36,21 +36,7 @@ public struct TaskContext<Key: Sendable, Work: Sendable>: Sendable {
   }
 }
 
-/// A participant that continuously requests work from a shared board.
-///
-/// Run the agent in a Swift task and cancel that task to stop it. Each worker
-/// holds at most one claim. Idle workers suspend until compatible work arrives.
-public struct TaskAgent: Sendable {
-  public let id: AgentID
-  public let maxConcurrentTasks: Int
-
-  /// Creates an agent with a positive limit on concurrent work per run.
-  public init(id: AgentID, maxConcurrentTasks: Int = 1) {
-    precondition(maxConcurrentTasks > 0, "An agent needs at least one worker.")
-    self.id = id
-    self.maxConcurrentTasks = maxConcurrentTasks
-  }
-
+extension TaskRunner {
   /// Performs matching work as it becomes ready, respecting reservations.
   public func run<Key, Work>(
     on board: GraphBoard<Key, Work>,

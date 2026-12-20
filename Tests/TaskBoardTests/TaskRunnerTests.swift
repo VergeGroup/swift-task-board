@@ -3,8 +3,8 @@ import TaskBoard
 import TaskGraph
 import Testing
 
-/// Runs the public agent loop against a live board, including human intervention.
-@Suite struct TaskAgentTests {
+/// Runs the public runner loop against a live board, including human intervention.
+@Suite struct TaskRunnerTests {
   private typealias Graph = TaskGraph<String, Int>
   private typealias Board = GraphBoard<String, Int>
 
@@ -35,7 +35,7 @@ import Testing
     let board = Board(graph: plan)
     let ids = plan.nodes.map(\.id)
     let run = Task {
-      await TaskAgent(id: "writer").run(on: board) { node, _ in
+      await TaskRunner(id: "writer").run(on: board) { node, _ in
         #expect(node.key != "review")
       }
     }
@@ -53,7 +53,7 @@ import Testing
     #expect(finished[ids[3]]?.status == .completed(by: "writer"))
     #expect(finished[ids[3]]?.dependencies == [ids[1], ids[2]])
 
-    // The agent also serves additions after the entire initial plan finishes.
+    // The runner also serves additions after the entire initial plan finishes.
     let extra = try await board.insert(key: "send", work: 4, dependsOn: [ids[3]])
     _ = try await wait(board) { $0[extra]?.status == .completed(by: "writer") }
     run.cancel()
@@ -63,7 +63,7 @@ import Testing
   @Test func capacityLimitsOutstandingWorkAndCancellationReleasesCheckpoints() async throws {
     let board = Board()
     let run = Task {
-      await TaskAgent(id: "art", maxConcurrentTasks: 2).run(
+      await TaskRunner(id: "art", maxConcurrentTasks: 2).run(
         on: board, matching: { $0.key == "image" }
       ) { node, context in
         #expect(node.status == .running(context.claim))
@@ -92,7 +92,7 @@ import Testing
     let initial = try await board.insert(key: "import", work: 0)
     let dependent = try await board.insert(key: "publish", work: 2, dependsOn: [initial])
     let run = Task {
-      await TaskAgent(id: "worker").run(on: board) { node, context in
+      await TaskRunner(id: "worker").run(on: board) { node, context in
         if node.work == 0 {
           try await context.save(1)
           throw Interruption()
@@ -139,8 +139,8 @@ import Testing
     let attempts = Attempts()
     let workers = (0..<8).map { index in
       Task {
-        let agent = TaskAgent(id: AgentID(rawValue: "worker-\(index)"), maxConcurrentTasks: 2)
-        await agent.run(on: board) { node, _ in
+        let runner = TaskRunner(id: RunnerID(rawValue: "worker-\(index)"), maxConcurrentTasks: 2)
+        await runner.run(on: board) { node, _ in
           await attempts.record(node.id)
         }
       }

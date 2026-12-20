@@ -42,18 +42,18 @@ try await board.shutdown()
 1. Give the queue the **same manager** that accepted earlier uploads. Route all producers through this owner, including retries. If the manager is shared, account for unrelated operations too. A long-lived operation can keep the transition waiting indefinitely.
 2. Call `moveToBoard()` from the feature owner. The actor changes the destination before it can accept another submission. Repeated calls share the same transition. The old manager waits for a snapshot of registrations. Calling this wait from an old operation would make it wait for itself.
 3. Keep the old handles for results and errors. A zero count can still leave cancellation cleanup in progress. `waitForAll()` includes this cleanup and tells you when work has ended. Decide how to handle failures before starting any work that requires an earlier success.
-4. Call `start()` to register the uploader once the previous work drains. Cancelling the registration during the transition leaves new work pending. Call `start()` again to register the worker. Remove the old dependency once the last feature and any transitive clients no longer need it.
+4. Call `start()` to register the runner once the previous work drains. It provides the uploader required by queued tasks. Cancelling the registration during the transition leaves new work pending. Call `start()` again to register the worker. Remove the old dependency once the last feature and any transitive clients no longer need it.
 
 ## Check each call site
 
 | Existing behavior | What to check when moving it |
 | --- | --- |
 | `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Filter snapshots by key **and status** because completed nodes remain. Use stable string keys and `board.count(query:)` for active work. |
-| `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per agent and task type. A single worker gives no FIFO guarantee. |
+| `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per runner and task type. A single worker gives no FIFO guarantee. |
 | `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. The board mode has the same termination rule. Use explicit graph dependencies when successors require success. A failed prerequisite blocks them until a successful retry or an explicit edit. |
 | `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Use the corresponding board mode or cancellation call. Cancellation is cooperative and cleanup can overlap replacement. Handle stale results at the effect boundary. |
 | `.discardIfBusy` (formerly `.dropIfBusy`) | Use `.discardIfBusy` on the board. A rejected submission throws `CancellationError` at insertion. |
-| Typed task handles and `@LocalTask` | Keep the manager for callers relying on those contracts. Agents record an outcome on the graph. The board owns worker lifetime. The app owns any typed result storage. |
+| Typed task handles and `@LocalTask` | Keep the manager for callers relying on those contracts. Runners record an outcome on the graph. The board owns worker lifetime. The app owns any typed result storage. |
 
 ## Recovery
 

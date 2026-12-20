@@ -3,6 +3,8 @@
 ## Unreleased
 
 - **Breaking change** — Rename the generic `TaskBoard<Key, Work>` to `GraphBoard<Key, Work>`. The module name and graph APIs stay the same.
+- **TaskRunner** provides typed runtime dependencies. Tasks wait for a matching runner. Unregistering drains active attempts without cancelling them. The old `TaskAgent` name remains a deprecated alias for graph clients.
+- **Development API changes** — Use `runners:` and `standardRunner` for board setup and `TransientTaskContext<Self>` in transient tasks. Pass `AnyTransientTask` directly to `insert`. This wrapper preserves each task’s runtime requirements and no longer conforms to `TransientTask`.
 - **TaskBoard** owns workers and supports keyed submission modes, queries, reservations and per-type concurrency limits.
 - **Persistence** adds resumable tasks, transient closures, versioned schemas, explicit mismatch policies and app-defined storage.
 - The SwiftUI preview and TaskManager migration example now use board-owned execution.

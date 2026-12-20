@@ -13,8 +13,13 @@ actor UploadQueue {
     case queued(TaskNodeID)
   }
 
+  /// The live uploader becomes available to queued work after handoff.
+  private struct Uploader: Sendable {
+    let upload: @Sendable (String) async throws -> Void
+  }
+
   private let manager: TaskManager
-  private let board = TaskBoard(agents: [])
+  private let board = TaskBoard(runners: [])
   private let upload: @Sendable (String) async throws -> Void
   private var handoff: Task<TaskBoard, Never>?
 
@@ -30,8 +35,8 @@ actor UploadQueue {
   /// Registers each file with exactly one scheduler.
   func submit(_ file: String) async throws -> Receipt {
     if handoff != nil {
-      return .queued(try await board.task(key: "uploads") { [upload] in
-        try await upload(file)
+      return .queued(try await board.task(key: "uploads", dependencies: Uploader.self) { uploader in
+        try await uploader.upload(file)
       })
     }
     // No suspension between choosing the manager and registering the upload.
@@ -60,6 +65,6 @@ actor UploadQueue {
   func start() async {
     let ready = await moveToBoard().value
     guard !Task.isCancelled else { return }
-    await ready.register(TaskAgent(id: "uploader"))
+    await ready.register(TaskRunner(id: "uploader") { Uploader(upload: upload) })
   }
 }

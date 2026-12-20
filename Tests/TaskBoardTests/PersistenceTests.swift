@@ -87,7 +87,7 @@ struct PersistenceTests {
       feature
       Transfer.self
     }
-    let board = TaskBoard(schema: schema, agents: [])
+    let board = TaskBoard(schema: schema, runners: [])
     let a = try await board.insert(key: "a", task: Publish())
     let b = try await board.task(key: "b", mode: .waitForExisting(query: .key("a"))) {}
     let c = try await board.insert(
@@ -118,7 +118,7 @@ struct PersistenceTests {
   }
 
   @Test func migrationDecodesEveryRecordBeforeStart() async throws {
-    let board = TaskBoard(schema: TaskSchema { Transfer.self }, agents: [])
+    let board = TaskBoard(schema: TaskSchema { Transfer.self }, runners: [])
     let id = try await board.insert(key: "upload", task: Transfer())
     let snapshot = try await board.snapshot()
     let migrated = TaskSchema(Transfer.self) { encoded in
@@ -171,7 +171,7 @@ struct PersistenceTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Publish.self },
       storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
-      schemaMismatchPolicy: .discard, agents: [])
+      schemaMismatchPolicy: .discard, runners: [])
     try await withThrowingTaskGroup(of: Void.self) { group in
       for i in 1...24 {
         group.addTask { try await board.insert(key: "\(i)", task: Publish()) }
@@ -243,7 +243,7 @@ struct PersistenceTests {
       Transfer.self
       Publish.self
     }
-    let board = TaskBoard(schema: schema, agents: [])
+    let board = TaskBoard(schema: schema, runners: [])
     let first = try await board.insert(key: "send", task: Transfer())
     let second = try await board.insert(key: "send", mode: .waitForExisting, task: Publish())
     let restored = try TaskBoard(

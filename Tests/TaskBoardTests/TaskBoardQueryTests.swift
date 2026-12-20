@@ -50,11 +50,11 @@ struct TaskBoardQueryTests {
     try await board.finish(claim)
   }
 
-  @Test func agentReusesQueryOnNewlyReadyWork() async throws {
+  @Test func runnerReusesQueryOnNewlyReadyWork() async throws {
     let board = Board()
     let filter = Board.Query.allOf(.key("upload"), .matching { $0.work > 0 })
     let worker = Task {
-      await TaskAgent(id: "bot").run(on: board, matching: filter) { node, _ in
+      await TaskRunner(id: "bot").run(on: board, matching: filter) { node, _ in
         #expect(node.work == 1)
       }
     }

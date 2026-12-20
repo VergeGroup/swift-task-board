@@ -1,43 +1,55 @@
 import Foundation
 import TaskGraph
 
+/// The runtime requirements shared by persistent and transient tasks.
+public protocol BoardTask: Sendable {
+  /// The exact value a runner must provide. Omit it for independent work.
+  associatedtype Dependencies: Sendable = Void
+
+  /// Maximum simultaneous attempts of this type across keys and runners on one board.
+  static var maxConcurrentTasks: Int { get }
+}
+
+extension BoardTask {
+  public static var maxConcurrentTasks: Int { .max }
+}
+
 /// A resumable value. Use a stable type ID across launches and type renames.
 ///
 /// Keep configuration and checkpoints in the value. Each attempt starts at the
-/// beginning of perform with the last explicitly saved value.
-public protocol PersistentTask: Codable, Sendable {
+/// beginning of perform with the last explicitly saved value and fresh dependencies.
+public protocol PersistentTask: BoardTask, Codable {
   static var typeID: String { get }
   static var version: Int { get }
-  /// Maximum simultaneous attempts of this type across keys on one board.
-  static var maxConcurrentTasks: Int { get }
   mutating func perform(context: PersistentTaskContext<Self>) async throws
 }
 
 extension PersistentTask {
   public static var version: Int { 1 }
-  public static var maxConcurrentTasks: Int { .max }
 }
 
 /// Work that lives for the lifetime of a board and can capture runtime dependencies.
-public protocol TransientTask: Sendable {
-  static var maxConcurrentTasks: Int { get }
-  func perform(context: TransientTaskContext) async throws
+public protocol TransientTask: BoardTask {
+  func perform(context: TransientTaskContext<Self>) async throws
 }
 
-extension TransientTask {
-  public static var maxConcurrentTasks: Int { .max }
-}
+/// The typed context of one transient attempt.
+public typealias TransientTaskContext<Work: TransientTask> = TaskExecutionContext<Work.Dependencies>
 
-/// Identifies a transient attempt without exposing the board's mutable graph.
-public struct TransientTaskContext: Sendable {
+/// A claim and the one dependency set selected for this execution.
+public struct TaskExecutionContext<Dependencies: Sendable>: Sendable {
   public let claim: TaskClaim
+  public let dependencies: Dependencies
   public var taskID: TaskNodeID { claim.taskID }
+  public var runnerID: RunnerID { claim.agentID }
 }
 
 /// A checkpoint writer scoped to one attempt and the original task type.
 public struct PersistentTaskContext<Work: PersistentTask>: Sendable {
   public let claim: TaskClaim
+  public let dependencies: Work.Dependencies
   public var taskID: TaskNodeID { claim.taskID }
+  public var runnerID: RunnerID { claim.agentID }
   fileprivate let write: @Sendable (Work) async throws -> Void
 
   /// Waits for the configured storage to accept the checkpoint. Transient
@@ -47,18 +59,36 @@ public struct PersistentTaskContext<Work: PersistentTask>: Sendable {
   }
 }
 
-/// The behavior and concurrency constraint shared by both kinds of work.
+typealias Checkpoint = @Sendable (ExecutableTask) async throws -> Void
+typealias Attempt = @Sendable (TaskClaim, @escaping Checkpoint) async throws -> Void
+
+/// Retains the concrete task's requirements through erasure. Bind on each
+/// attempt so neither the graph nor a checkpoint retains runner dependencies.
 private struct Operation: Sendable {
   let type: ObjectIdentifier
   let limit: Int
-  let run: @Sendable (TaskClaim, @escaping Checkpoint) async throws -> Void
+  let bind: @Sendable (TaskRunnerDependencies) -> Attempt?
+
+  private init<T: BoardTask>(
+    _ type: T.Type,
+    perform: @escaping @Sendable (TaskExecutionContext<T.Dependencies>, @escaping Checkpoint) async throws -> Void
+  ) {
+    self.type = ObjectIdentifier(type)
+    limit = T.maxConcurrentTasks
+    bind = { environment in
+      guard let dependencies = environment.resolve(T.Dependencies.self) else { return nil }
+      return { claim, save in
+        try await perform(.init(claim: claim, dependencies: dependencies), save)
+      }
+    }
+  }
 
   init<T: PersistentTask>(_ task: T, persistent: Bool) {
-    type = ObjectIdentifier(T.self)
-    limit = T.maxConcurrentTasks
-    run = { claim, save in
+    self.init(T.self) { context, save in
       var current = task
-      try await current.perform(context: .init(claim: claim) { updated in
+      try await current.perform(context: .init(
+        claim: context.claim, dependencies: context.dependencies
+      ) { updated in
         if persistent {
           try await save(.persistent(AnyPersistentTask(updated)))
         } else {
@@ -69,13 +99,9 @@ private struct Operation: Sendable {
   }
 
   init<T: TransientTask>(_ task: T) {
-    type = ObjectIdentifier(T.self)
-    limit = T.maxConcurrentTasks
-    run = { claim, _ in try await task.perform(context: .init(claim: claim)) }
+    self.init(T.self) { context, _ in try await task.perform(context: context) }
   }
 }
-
-typealias Checkpoint = @Sendable (ExecutableTask) async throws -> Void
 
 /// Retains a concrete task's checkpoint type after heterogeneous registration.
 public struct AnyPersistentTask: Sendable {
@@ -96,21 +122,31 @@ public struct AnyPersistentTask: Sendable {
   public func encode() throws -> EncodedTask { try encodeValue() }
 }
 
-/// Erases an operation or opts a resumable task out of durable storage.
-public struct AnyTransientTask: TransientTask {
+/// Erases a task while preserving its runner requirements and concurrency limit.
+///
+/// An erased value can represent different dependency types. Pass it directly
+/// to the board, which resolves those requirements for each attempt.
+public struct AnyTransientTask: Sendable {
   fileprivate let operation: Operation
 
   /// Wraps a closure as an in-memory operation.
-  public init(_ perform: @escaping @Sendable (TransientTaskContext) async throws -> Void) {
-    operation = Operation(ClosureTask(body: perform))
+  public init(_ perform: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void) {
+    operation = Operation(ClosureTask<Void>(body: perform))
   }
 
   public init(_ perform: @escaping @Sendable () async throws -> Void) {
     self.init { _ in try await perform() }
   }
 
+  /// Waits for a runner providing the requested value before invoking the closure.
+  public init<D: Sendable>(
+    dependencies: D.Type, _ perform: @escaping @Sendable (D) async throws -> Void
+  ) {
+    operation = Operation(ClosureTask<D> { try await perform($0.dependencies) })
+  }
+
   public init<T: TransientTask>(_ task: T) {
-    if let erased = task as? Self { self = erased } else { operation = Operation(task) }
+    operation = Operation(task)
   }
 
   /// The board keeps checkpoints from this task in memory for retries.
@@ -118,13 +154,9 @@ public struct AnyTransientTask: TransientTask {
     operation = Operation(task, persistent: false)
   }
 
-  public func perform(context: TransientTaskContext) async throws {
-    try await operation.run(context.claim) { _ in }
-  }
-
-  private struct ClosureTask: TransientTask {
-    let body: @Sendable (TransientTaskContext) async throws -> Void
-    func perform(context: TransientTaskContext) async throws { try await body(context) }
+  private struct ClosureTask<Dependencies: Sendable>: TransientTask {
+    let body: @Sendable (TaskExecutionContext<Dependencies>) async throws -> Void
+    func perform(context: TransientTaskContext<Self>) async throws { try await body(context) }
   }
 }
 
@@ -142,7 +174,7 @@ public enum ExecutableTask: Sendable {
 
   var type: ObjectIdentifier { operation.type }
   var limit: Int { operation.limit }
-  func run(_ claim: TaskClaim, save: @escaping Checkpoint) async throws {
-    try await operation.run(claim, save)
+  func bind(to dependencies: TaskRunnerDependencies) -> Attempt? {
+    operation.bind(dependencies)
   }
 }

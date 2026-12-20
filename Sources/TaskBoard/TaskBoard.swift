@@ -20,12 +20,27 @@ public actor TaskBoard {
   private var closed = false
   private var finalized = false
 
-  /// An agent selects eligible work. Per-type limits apply across all agents.
+  /// An active registration, in the order runners were added.
   private struct Registration {
-    let agent: TaskAgent
+    let runner: TaskRunner
     let query: Query
+
+    /// Bind the environment before claiming, so an incompatible runner
+    /// cannot change the task's status or consume a concurrency slot.
+    func attempt(for node: Graph.Node, running: Int) -> Attempt? {
+      guard node.assignee == nil || node.assignee == runner.id,
+        running < runner.maxConcurrentTasks, query.matches(node)
+      else { return nil }
+      return node.work.bind(to: runner.dependencies)
+    }
+
+    static func initial(_ runners: [TaskRunner]) -> [Self] {
+      precondition(Set(runners.map(\.id)).count == runners.count, "Duplicate runner ID")
+      return runners.map { Registration(runner: $0, query: .all) }
+    }
   }
-  private var agents: [Registration] = []
+  private var registrations: [Registration]
+  private var drains: [RunnerID: Task<Void, Never>] = [:]
 
   /// A failed write of a worker's outcome pauses scheduling until a successful flush.
   public private(set) var storageError: (any Error)?
@@ -52,36 +67,36 @@ public actor TaskBoard {
     }
   }
 
-  /// The default board executes unreserved work automatically.
-  public static var standardAgent: TaskAgent {
-    TaskAgent(id: "board", maxConcurrentTasks: .max)
+  /// Runs unreserved work that requires no dependencies.
+  public static var standardRunner: TaskRunner {
+    TaskRunner(id: "board", maxConcurrentTasks: .max)
   }
 
-  /// Creates an empty in-memory board. Pass an empty agent list for manual execution.
-  public init(schema: TaskSchema = .empty, agents: [TaskAgent] = [TaskBoard.standardAgent]) {
+  /// Creates an empty in-memory board. Pass an empty runner list for manual execution.
+  public init(schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]) {
     self.schema = schema
     self.storage = nil
     self.state = BoardState()
-    self.agents = agents.map { Registration(agent: $0, query: .all) }
+    self.registrations = Registration.initial(runners)
     enabled = true
   }
 
   /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
   public init(
-    graph: Graph, schema: TaskSchema = .empty, agents: [TaskAgent] = [TaskBoard.standardAgent]
+    graph: Graph, schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]
   ) throws {
     for node in graph.nodes { try schema.validate(node.work) }
     self.schema = schema
     self.storage = nil
     self.state = BoardState(graph: graph)
-    self.agents = agents.map { Registration(agent: $0, query: .all) }
+    self.registrations = Registration.initial(runners)
   }
 
   /// Validates the entire snapshot before a worker can start.
   public init(
     restoring snapshot: TaskBoardSnapshot, schema: TaskSchema,
     storage: TaskBoardStorage? = nil, schemaMismatchPolicy: SchemaMismatchPolicy,
-    agents: [TaskAgent] = [TaskBoard.standardAgent],
+    runners: [TaskRunner] = [TaskBoard.standardRunner],
     onRestorationFailure: (@Sendable (TaskRestorationFailure) -> Void)? = nil
   ) throws {
     self.schema = schema
@@ -90,19 +105,19 @@ public actor TaskBoard {
     self.state = try BoardState(
       restoring: snapshot, schema: schema, policy: schemaMismatchPolicy,
       onFailure: onRestorationFailure)
-    self.agents = agents.map { Registration(agent: $0, query: .all) }
+    self.registrations = Registration.initial(runners)
   }
 
   /// Opens a durable board. An absent snapshot creates a new board. Load errors propagate.
   public static func open(
     schema: TaskSchema, storage: TaskBoardStorage, schemaMismatchPolicy: SchemaMismatchPolicy,
-    agents: [TaskAgent] = [TaskBoard.standardAgent],
+    runners: [TaskRunner] = [TaskBoard.standardRunner],
     onRestorationFailure: (@Sendable (TaskRestorationFailure) -> Void)? = nil
   ) async throws -> TaskBoard {
     let snapshot = try await storage.load() ?? TaskBoardSnapshot(version: 1, tasks: [])
     let board = try TaskBoard(
       restoring: snapshot, schema: schema, storage: storage,
-      schemaMismatchPolicy: schemaMismatchPolicy, agents: agents,
+      schemaMismatchPolicy: schemaMismatchPolicy, runners: runners,
       onRestorationFailure: onRestorationFailure)
     await board.start()
     return board
@@ -177,7 +192,17 @@ public actor TaskBoard {
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
     assignee: AgentID? = nil, task: T
   ) async throws -> TaskNodeID {
-    try await submit(key, mode, priority, assignee, .transient(AnyTransientTask(task)))
+    try await insert(
+      key: key, mode: mode, priority: priority, assignee: assignee, task: AnyTransientTask(task))
+  }
+
+  /// Registers an erased operation with the requirements of its original type.
+  @discardableResult
+  public func insert(
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, task: AnyTransientTask
+  ) async throws -> TaskNodeID {
+    try await submit(key, mode, priority, assignee, .transient(task))
   }
 
   /// Registers a closure as transient work. Inspect its outcome on the graph.
@@ -189,6 +214,18 @@ public actor TaskBoard {
     try await insert(
       key: key, mode: mode, priority: priority, assignee: assignee,
       task: AnyTransientTask(operation))
+  }
+
+  /// Runs a transient closure when a runner provides this exact dependency type.
+  @discardableResult
+  public func task<D: Sendable>(
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, dependencies: D.Type,
+    _ operation: @escaping @Sendable (D) async throws -> Void
+  ) async throws -> TaskNodeID {
+    try await insert(
+      key: key, mode: mode, priority: priority, assignee: assignee,
+      task: AnyTransientTask(dependencies: dependencies, operation))
   }
 
   /// Registers a transient operation without a context parameter.
@@ -204,7 +241,8 @@ public actor TaskBoard {
   @discardableResult
   public func insert(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, operation: @escaping @Sendable (TransientTaskContext) async throws -> Void
+    assignee: AgentID? = nil,
+    operation: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void
   ) async throws -> TaskNodeID {
     try await insert(
       key: key, mode: mode, priority: priority, assignee: assignee,
@@ -291,16 +329,50 @@ public actor TaskBoard {
 
   // MARK: Worker lifecycle
 
-  /// Registers or replaces an agent's selection for future assignments.
-  public func register(_ agent: TaskAgent, matching query: Query = .all) {
-    agents.removeAll { $0.agent.id == agent.id }
-    agents.append(Registration(agent: agent, query: query))
+  /// Adds an execution environment and reconsiders pending work.
+  ///
+  /// Returns false if the board is closed or this ID is active or draining.
+  /// To replace a runner's dependencies, await unregister before registering again.
+  @discardableResult
+  public func register(_ runner: TaskRunner, matching query: Query = .all) -> Bool {
+    guard !closed, runnerStatus(runner.id) == nil else { return false }
+    registrations.append(Registration(runner: runner, query: query))
     schedule()
+    return true
   }
 
-  /// Stops new assignments to this agent. Existing attempts finish normally.
-  public func unregister(_ id: AgentID) {
-    agents.removeAll { $0.agent.id == id }
+  /// Returns nil once the registration and its last attempt are gone.
+  public func runnerStatus(_ id: RunnerID) -> TaskRunnerStatus? {
+    if drains[id] != nil { return .draining }
+    return registrations.contains { $0.runner.id == id } ? .active : nil
+  }
+
+  /// Stops new assignments and waits for this runner's attempts to finish normally.
+  ///
+  /// Concurrent callers join the same drain. Cancelling the caller does not
+  /// interrupt a worker. Call from outside the runner's own operations, since
+  /// they must return before this method can finish.
+  public func unregister(_ id: RunnerID) async {
+    if let drain = drains[id] {
+      await drain.value
+      return
+    }
+    guard let index = registrations.firstIndex(where: { $0.runner.id == id }) else { return }
+    registrations.remove(at: index)
+    let current = workers.compactMap { taskID, worker -> Task<Void, Never>? in
+      guard case .running(let claim) = graph[taskID]?.status, claim.agentID == id else { return nil }
+      return worker
+    }
+    guard !current.isEmpty else { return }
+
+    // Remove eligibility and reserve the ID in the same actor turn. Only this
+    // drain clears it, so a late waiter cannot remove a subsequent registration.
+    let drain = Task {
+      for worker in current { await worker.value }
+      drains[id] = nil
+    }
+    drains[id] = drain
+    await drain.value
   }
 
   public func start() {
@@ -321,6 +393,8 @@ public actor TaskBoard {
     if finalized { return }
     closed = true
     await stop()
+    registrations.removeAll()
+    for drain in Array(drains.values) { await drain.value }
     await acquire()
     defer { unlock() }
     if finalized { return }
@@ -333,10 +407,10 @@ public actor TaskBoard {
 
   private func schedule() {
     guard enabled, !closed, !writing, storageError == nil,
-      !agents.isEmpty, !graph.readyIDs.isEmpty else { return }
+      !registrations.isEmpty, !graph.readyIDs.isEmpty else { return }
 
     var types: [ObjectIdentifier: Int] = [:]
-    var counts: [AgentID: Int] = [:]
+    var counts: [RunnerID: Int] = [:]
     for id in workers.keys {
       guard let node = graph[id], case .running(let claim) = node.status else { continue }
       types[node.work.type, default: 0] += 1
@@ -344,32 +418,34 @@ public actor TaskBoard {
     }
     var claimed = false
     for id in graph.readyIDs {
-      guard let node = graph[id], types[node.work.type, default: 0] < node.work.limit,
-        let registration = agents.first(where: {
-          (node.assignee == nil || node.assignee == $0.agent.id)
-            && counts[$0.agent.id, default: 0] < $0.agent.maxConcurrentTasks
-            && $0.query.matches(node)
-        }) else { continue }
-      let agent = registration.agent.id
-      do {
-        let claim = try state.graph.claim(id, by: agent)
-        types[node.work.type, default: 0] += 1
-        counts[agent, default: 0] += 1
-        claimed = true
-        launch(node.work, claim: claim, priority: state.priorities[id])
-      } catch {
-        preconditionFailure("Ready task could not be claimed: \(error)")
+      guard let node = graph[id], types[node.work.type, default: 0] < node.work.limit else {
+        continue
+      }
+      for registration in registrations {
+        let runnerID = registration.runner.id
+        guard let attempt = registration.attempt(for: node, running: counts[runnerID, default: 0])
+        else { continue }
+        do {
+          let claim = try state.graph.claim(id, by: runnerID)
+          types[node.work.type, default: 0] += 1
+          counts[runnerID, default: 0] += 1
+          claimed = true
+          launch(attempt, claim: claim, priority: state.priorities[id])
+        } catch {
+          preconditionFailure("Ready task could not be claimed: \(error)")
+        }
+        break
       }
     }
     if claimed { publish() }
   }
 
-  private func launch(_ task: ExecutableTask, claim: TaskClaim, priority: TaskPriority?) {
+  private func launch(_ attempt: @escaping Attempt, claim: TaskClaim, priority: TaskPriority?) {
     workers[claim.taskID] = Task.detached(priority: priority) { [weak self] in
       let outcome: Outcome
       do {
         try Task.checkCancellation()
-        try await task.run(claim) { [weak self] updated in
+        try await attempt(claim) { [weak self] updated in
           guard let self else { throw CancellationError() }
           try await self.checkpoint(claim, updated)
         }

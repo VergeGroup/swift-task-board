@@ -2,8 +2,20 @@
 import SwiftUI
 import TaskGraph
 
-/// One person and one agent share a board. Publishing needs both branches.
+/// Drain the studio during the upload. Publishing waits for a runner and a review.
 private struct TaskBoardPreview: View {
+  /// Only a connected studio can upload the cover or publish the episode.
+  private struct Studio: Sendable {
+    let delay: Duration
+  }
+
+  private static let runner = TaskRunner(id: "Studio") { Studio(delay: .seconds(2)) }
+  private static let simulatedWork = ExecutableTask.transient(
+    AnyTransientTask(dependencies: Studio.self) { studio in
+      try await Task.sleep(for: studio.delay)
+    }
+  )
+
   private static let plan = TaskBoard.Graph {
     Parallel {
       Step(key: "Review notes", work: .transient(AnyTransientTask {}), assignee: "You")
@@ -12,12 +24,9 @@ private struct TaskBoardPreview: View {
     Step(key: "Publish episode", work: simulatedWork)
   }
 
-  private static let simulatedWork = ExecutableTask.transient(AnyTransientTask {
-    try await Task.sleep(for: .seconds(2))
-  })
-
   @State private var session = UUID()
   @State private var board: TaskBoard?
+  @State private var runnerStatus: TaskRunnerStatus?
   @State private var failure: String?
   @State private var graph = plan
 
@@ -26,6 +35,28 @@ private struct TaskBoardPreview: View {
       HStack {
         Text("Task Board").font(.headline)
         Spacer()
+        if let board {
+          switch runnerStatus {
+          case .active:
+            Button("Drain") {
+              runnerStatus = .draining
+              Task {
+                await board.unregister(Self.runner.id)
+                if self.board === board { runnerStatus = nil }
+              }
+            }
+          case .draining:
+            Text("Draining…").foregroundStyle(.secondary)
+          case nil:
+            Button("Connect") {
+              Task {
+                if await board.register(Self.runner), self.board === board {
+                  runnerStatus = .active
+                }
+              }
+            }
+          }
+        }
         Button("Reset") { session = UUID() }
       }
       if let failure { Text(failure).foregroundStyle(.red) }
@@ -43,11 +74,11 @@ private struct TaskBoardPreview: View {
               }
             }
           case .pending:
-            Text(node.isReady ? "Ready" : "Waiting").foregroundStyle(.secondary)
+            Text(node.isReady ? "Waiting for runner" : "Waiting").foregroundStyle(.secondary)
           case .running(let claim):
             Label(claim.agentID.rawValue, systemImage: "play.fill").foregroundStyle(.orange)
-          case .completed(let agent):
-            Label(agent.rawValue, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+          case .completed(let participant):
+            Label(participant.rawValue, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
           case .failed:
             Text("Failed").foregroundStyle(.red)
           }
@@ -59,7 +90,8 @@ private struct TaskBoardPreview: View {
     .task(id: session) {
       do {
         failure = nil
-        let current = try TaskBoard(graph: Self.plan, agents: [.init(id: "Agent")])
+        let current = try TaskBoard(graph: Self.plan, runners: [Self.runner])
+        runnerStatus = .active
         board = current
         await current.start()
         for await update in await current.graphs() {

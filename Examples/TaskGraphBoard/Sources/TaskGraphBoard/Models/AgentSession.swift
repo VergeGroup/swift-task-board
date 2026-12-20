@@ -21,7 +21,7 @@ final class AgentSession {
   func start(_ id: AgentID) {
     guard workers[id] == nil else { return }
     workers[id] = Task { [board] in
-      await TaskAgent(id: id, maxConcurrentTasks: 1).run(on: board) { _, _ in
+      await TaskRunner(id: id, maxConcurrentTasks: 1).run(on: board) { _, _ in
         try await Task.sleep(for: .seconds(4))
       }
     }
