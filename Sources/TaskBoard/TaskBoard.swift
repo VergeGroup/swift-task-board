@@ -1,263 +1,429 @@
 import Foundation
 import TaskGraph
 
-/// A shared graph that hands each available task to one eligible worker.
+/// Owns a graph of executable tasks, their workers and an optional durable store.
 ///
-/// Create one board for all participants in a process. Workers request work
-/// with ``claimNext(for:matching:)``. A UI can observe ``snapshots()`` and claim
-/// particular tasks by ID. A board stays open when all current work is done.
-public actor TaskBoard<Key: Sendable, Work: Sendable> {
-  public typealias Graph = TaskGraph<Key, Work>
-  public typealias Node = Graph.Node
+/// Submit operations with a mode, or start from an explicit dependency graph.
+/// All edits pass through the board. Read `graph` for the live state and use
+/// `snapshot()` to export the durable records.
+public actor TaskBoard {
+  public typealias Graph = TaskGraph<String, ExecutableTask>
   public typealias Query = Graph.Query
 
-  private var graph: Graph
+  private let schema: TaskSchema
+  private let storage: TaskBoardStorage?
+  private var state: BoardState
+  private var lastSaved = TaskBoardSnapshot(version: 1, tasks: [])
   private var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
-  private var waiters: [Waiter] = []
+  private var workers: [TaskNodeID: Task<Void, Never>] = [:]
+  private var enabled = false
+  private var closed = false
+  private var finalized = false
 
-  /// Creates a board from a plan or the current state of a graph.
-  ///
-  /// Existing claims stay valid. Use ``init(restoring:)`` after the workers
-  /// that owned those claims have gone away.
-  public init(graph: Graph = .init()) {
-    self.graph = graph
+  /// An agent selects eligible work. Per-type limits apply across all agents.
+  private struct Registration {
+    let agent: TaskAgent
+    let query: Query
+  }
+  private var agents: [Registration] = []
+
+  /// A failed write of a worker's outcome pauses scheduling until a successful flush.
+  public private(set) var storageError: (any Error)?
+
+  // Actor isolation alone permits reentry while storage is suspended. Transfer
+  // admission directly to the next writer so no two changes share a baseline.
+  private var writing = false
+  private var writers: [CheckedContinuation<Void, Never>] = []
+
+  private func acquire() async {
+    if writing {
+      await withCheckedContinuation { writers.append($0) }
+    } else {
+      writing = true
+    }
   }
 
-  /// Resumes a saved graph, making interrupted work available under fresh claims.
-  ///
-  /// Only restore when the previous board and its workers are no longer active.
-  public init(restoring graph: Graph) {
-    self.graph = graph
-    self.graph.recoverInterruptedTasks()
+  private func unlock() {
+    if !writers.isEmpty {
+      writers.removeFirst().resume()
+    } else {
+      writing = false
+      schedule()
+    }
+  }
+
+  /// The default board executes unreserved work automatically.
+  public static var standardAgent: TaskAgent {
+    TaskAgent(id: "board", maxConcurrentTasks: .max)
+  }
+
+  /// Creates an empty in-memory board. Pass an empty agent list for manual execution.
+  public init(schema: TaskSchema = .empty, agents: [TaskAgent] = [TaskBoard.standardAgent]) {
+    self.schema = schema
+    self.storage = nil
+    self.state = BoardState()
+    self.agents = agents.map { Registration(agent: $0, query: .all) }
+    enabled = true
+  }
+
+  /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
+  public init(
+    graph: Graph, schema: TaskSchema = .empty, agents: [TaskAgent] = [TaskBoard.standardAgent]
+  ) throws {
+    for node in graph.nodes { try schema.validate(node.work) }
+    self.schema = schema
+    self.storage = nil
+    self.state = BoardState(graph: graph)
+    self.agents = agents.map { Registration(agent: $0, query: .all) }
+  }
+
+  /// Validates the entire snapshot before a worker can start.
+  public init(
+    restoring snapshot: TaskBoardSnapshot, schema: TaskSchema,
+    storage: TaskBoardStorage? = nil, schemaMismatchPolicy: SchemaMismatchPolicy,
+    agents: [TaskAgent] = [TaskBoard.standardAgent],
+    onRestorationFailure: (@Sendable (TaskRestorationFailure) -> Void)? = nil
+  ) throws {
+    self.schema = schema
+    self.storage = storage
+    self.lastSaved = snapshot
+    self.state = try BoardState(
+      restoring: snapshot, schema: schema, policy: schemaMismatchPolicy,
+      onFailure: onRestorationFailure)
+    self.agents = agents.map { Registration(agent: $0, query: .all) }
+  }
+
+  /// Opens a durable board. An absent snapshot creates a new board. Load errors propagate.
+  public static func open(
+    schema: TaskSchema, storage: TaskBoardStorage, schemaMismatchPolicy: SchemaMismatchPolicy,
+    agents: [TaskAgent] = [TaskBoard.standardAgent],
+    onRestorationFailure: (@Sendable (TaskRestorationFailure) -> Void)? = nil
+  ) async throws -> TaskBoard {
+    let snapshot = try await storage.load() ?? TaskBoardSnapshot(version: 1, tasks: [])
+    let board = try TaskBoard(
+      restoring: snapshot, schema: schema, storage: storage,
+      schemaMismatchPolicy: schemaMismatchPolicy, agents: agents,
+      onRestorationFailure: onRestorationFailure)
+    await board.start()
+    return board
   }
 
   deinit {
+    for worker in workers.values { worker.cancel() }
     for observer in observers.values { observer.finish() }
   }
 
-  /// Returns the current graph, including reservations, checkpoints and completions.
-  public func snapshot() -> Graph { graph }
+  public var graph: Graph { state.graph }
 
-  /// Observes the current graph followed by changes. Slow readers receive the latest state.
-  ///
-  /// Each call creates an independent subscription. Workers do not subscribe.
-  public func snapshots() -> AsyncStream<Graph> {
+  /// Yields the current graph immediately and coalesces changes for slow readers.
+  public func graphs() -> AsyncStream<Graph> {
     let id = UUID()
     let (stream, observer) = AsyncStream<Graph>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    observer.onTermination = { [weak self] _ in
-      Task { await self?.removeObserver(id) }
-    }
-    observers[id] = observer
+    observer.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
     observer.yield(graph)
+    if finalized { observer.finish() } else { observers[id] = observer }
     return stream
   }
 
-  private func removeObserver(_ id: UUID) {
-    observers.removeValue(forKey: id)
-  }
-
+  private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
   private func publish() {
     for observer in observers.values { observer.yield(graph) }
   }
 
-  // MARK: Editing
+  /// Exports durable work, omitting transient tasks and forwarding their incoming edges.
+  public func snapshot() throws -> TaskBoardSnapshot { try state.snapshot() }
 
-  /// Adds work, optionally reserving it before any worker can claim it.
+  /// Persists all current changes and resumes scheduling after a storage failure.
+  public func flush() async throws {
+    await acquire()
+    defer { unlock() }
+    guard !finalized else { throw TaskBoardError.closed }
+    try await persist(state, force: true)
+    storageError = nil
+  }
+
+  private func persist(_ next: BoardState, force: Bool = false) async throws {
+    guard let storage else { return }
+    let snapshot = try next.snapshot()
+    guard force || snapshot != lastSaved else { return }
+    try await storage.save(snapshot)
+    lastSaved = snapshot
+  }
+
+  /// Saves before making changes visible or cancelling previous attempts.
+  private func commit(_ next: BoardState) async throws {
+    if let storageError { throw storageError }
+    try await persist(next)
+    let cancelled = next.cancelling.subtracting(state.cancelling)
+    state = next
+    for id in cancelled { workers[id]?.cancel() }
+    publish()
+  }
+
+  // MARK: Submission
+
+  /// Registers a task with a known decoder and stores it before execution.
+  @discardableResult
+  public func insert<T: PersistentTask>(
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, task: T
+  ) async throws -> TaskNodeID {
+    try await submit(key, mode, priority, assignee, .persistent(AnyPersistentTask(task)))
+  }
+
+  /// Registers work for this board's lifetime.
+  @discardableResult
+  public func insert<T: TransientTask>(
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, task: T
+  ) async throws -> TaskNodeID {
+    try await submit(key, mode, priority, assignee, .transient(AnyTransientTask(task)))
+  }
+
+  /// Registers a closure as transient work. Inspect its outcome on the graph.
+  @discardableResult
+  public func task(
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, _ operation: @escaping @Sendable () async throws -> Void
+  ) async throws -> TaskNodeID {
+    try await insert(
+      key: key, mode: mode, priority: priority, assignee: assignee,
+      task: AnyTransientTask(operation))
+  }
+
+  /// Registers a transient operation without a context parameter.
   @discardableResult
   public func insert(
-    key: Key, work: Work, dependsOn dependencies: Set<TaskNodeID> = [], assignee: AgentID? = nil
-  ) throws -> TaskNodeID {
-    let id = try graph.insert(key: key, work: work, dependsOn: dependencies, assignee: assignee)
-    offerAndPublish(id)
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, operation: @escaping @Sendable () async throws -> Void
+  ) async throws -> TaskNodeID {
+    try await task(key: key, mode: mode, priority: priority, assignee: assignee, operation)
+  }
+
+  /// Registers a transient closure that can access its claim.
+  @discardableResult
+  public func insert(
+    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
+    assignee: AgentID? = nil, operation: @escaping @Sendable (TransientTaskContext) async throws -> Void
+  ) async throws -> TaskNodeID {
+    try await insert(
+      key: key, mode: mode, priority: priority, assignee: assignee,
+      task: AnyTransientTask(operation))
+  }
+
+  private func submit(
+    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: AgentID?, _ task: ExecutableTask
+  ) async throws -> TaskNodeID {
+    try schema.validate(task)
+    await acquire()
+    defer { unlock() }
+    try Task.checkCancellation()
+    guard !closed else { throw TaskBoardError.closed }
+    var submission = Submission(key: key, state: state)
+    mode.submit(&submission)
+    guard submission.accepted else { throw CancellationError() }
+
+    var next = state
+    try next.cancel(submission.cancellations)
+    let id = try next.graph.insert(
+      key: key, work: task, dependsOn: submission.dependencies, assignee: assignee)
+    next.priorities[id] = priority
+    if !submission.dependencies.isEmpty { next.waitsForTermination.insert(id) }
+    try await commit(next)
     return id
   }
 
-  /// Resolves prerequisites and inserts the task in the same actor turn.
-  ///
-  /// Later matches do not extend the wait. If nothing matches, the new task
-  /// can be claimed immediately.
-  @discardableResult
-  public func insert(
-    key: Key, work: Work, dependsOn query: Query, assignee: AgentID? = nil
-  ) throws -> TaskNodeID {
-    let id = try graph.insert(key: key, work: work, dependsOn: query, assignee: assignee)
-    offerAndPublish(id)
-    return id
+  /// Counts pending and running tasks, excluding attempts already being cancelled.
+  public func count(query: Query = .all) -> Int { state.active(query).count }
+
+  /// Cancels all current registrations. Running work cooperates with cancellation.
+  public func cancelAll() async throws { try await cancel(query: .all) }
+
+  /// Cancels matching pending or running operations at the time of admission.
+  public func cancel(query: Query) async throws {
+    try await edit { state in try state.cancel(state.active(query)) }
   }
 
-  /// Reserves work for a person or agent. Pass `nil` to open it to everyone.
-  public func assign(_ id: TaskNodeID, to assignee: AgentID?) throws {
-    try graph.assign(id, to: assignee)
-    offerAndPublish(id)
+  public func cancel(key: String) async throws { try await cancel(query: .key(key)) }
+
+  public func cancel(_ id: TaskNodeID) async throws {
+    try await cancel(query: .matching { $0.id == id })
   }
 
-  /// Replaces pending work and checks whether it now matches a waiting worker.
-  public func update(_ id: TaskNodeID, work: Work) throws {
-    try graph.update(id, work: work)
-    offerAndPublish(id)
-  }
-
-  /// Replaces the prerequisites of pending work.
-  public func setDependencies(_ dependencies: Set<TaskNodeID>, for id: TaskNodeID) throws {
-    try graph.setDependencies(dependencies, for: id)
-    offerAndPublish(id)
-  }
-
-  /// Replaces prerequisites with current matches except the target, rejecting cycles.
-  public func setDependencies(_ query: Query, for id: TaskNodeID) throws {
-    try graph.setDependencies(query, for: id)
-    offerAndPublish(id)
-  }
-
-  /// Removes a task and passes its prerequisites to its successors.
-  public func remove(_ id: TaskNodeID) throws {
-    let ready = try graph.cancel(id)
-    for next in ready { offer(next) }
-    publish()
-  }
-
-  // MARK: Execution
-
-  /// Claims a specific ready task for a person or an agent without waiting.
-  public func claim(_ id: TaskNodeID, by agentID: AgentID) throws -> TaskClaim {
-    let claim = try graph.claim(id, by: agentID)
-    publish()
-    return claim
-  }
-
-  /// Waits for a compatible task and claims it before resuming the caller.
-  ///
-  /// Empty boards accept requests. Each newly available task goes to the oldest
-  /// eligible waiter. Keep the predicate fast, synchronous and dependent only on
-  /// the supplied pending node. Task order among multiple ready nodes is unspecified.
-  ///
-  /// Cancellation while waiting throws `CancellationError`. Once this call
-  /// returns, the caller owns the claim and must finish, fail or release it.
-  public func claimNext(
-    for agentID: AgentID, matching matches: @escaping @Sendable (Node) -> Bool = { _ in true }
-  ) async throws -> TaskClaim {
-    try await nextAssignment(for: agentID, matching: matches).claim
-  }
-
-  /// Waits for a ready, eligible node matching the query, including future arrivals.
-  public func claimNext(for agentID: AgentID, matching query: Query) async throws -> TaskClaim {
-    try await claimNext(for: agentID, matching: query.matches)
-  }
-
-  /// Saves a checkpoint in the graph without releasing this claim.
-  public func save(_ claim: TaskClaim, work: Work) throws {
-    try graph.save(claim, work: work)
-    publish()
-  }
-
-  /// Records success and offers only the successors that have just become ready.
-  public func finish(_ claim: TaskClaim) throws {
-    let ready = try graph.finish(claim)
-    for next in ready { offer(next) }
-    publish()
-  }
-
-  /// Returns unfinished work to the board, preserving its reservation and last checkpoint.
-  public func release(_ claim: TaskClaim) throws {
-    try graph.release(claim)
-    offerAndPublish(claim.taskID)
-  }
-
-  /// Records a failure. Dependents wait until the task is retried and completed.
-  public func fail(_ claim: TaskClaim, message: String) throws {
-    try graph.fail(claim, message: message)
-    publish()
-  }
-
-  /// Makes failed work available for another attempt.
-  public func retry(_ id: TaskNodeID) throws {
-    try graph.retry(id)
-    offerAndPublish(id)
-  }
-
-  // MARK: Matching
-
-  /// A claim and the node captured during the same actor turn.
-  struct Assignment: Sendable {
-    let claim: TaskClaim
-    let node: Node
-  }
-
-  /// One outstanding request per idle worker, including multiple workers of one agent.
-  private struct Waiter {
-    let id: UUID
-    let agentID: AgentID
-    let matches: @Sendable (Node) -> Bool
-    let continuation: CheckedContinuation<Assignment, Error>
-
-    func accepts(_ node: Node) -> Bool {
-      (node.assignee == nil || node.assignee == agentID) && matches(node)
+  /// Waits for a snapshot of active registrations, including cancellation cleanup.
+  /// Call outside those operations. Blocked or reserved work may require intervention.
+  public func waitForAll() async {
+    let ids = graph.ids(matching: .anyOf(.pending, .running))
+    for await update in graphs() {
+      if ids.allSatisfy({ id in
+        switch update[id]?.status {
+        case .pending, .running: false
+        default: true
+        }
+      }) { return }
     }
   }
 
-  /// The number of idle workers with an outstanding request.
-  public var waitingCount: Int { waiters.count }
+  private func edit(_ change: (inout BoardState) throws -> Void) async throws {
+    await acquire()
+    defer { unlock() }
+    guard !closed else { throw TaskBoardError.closed }
+    var next = state
+    try change(&next)
+    try await commit(next)
+  }
 
-  func nextAssignment(
-    for agentID: AgentID, matching matches: @escaping @Sendable (Node) -> Bool
-  ) async throws -> Assignment {
-    let requestID = UUID()
-    let assignment: Assignment = try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { continuation in
-        // Registration and the initial lookup must be atomic with respect to
-        // both cancellation and graph edits. No other waiter can use these nodes.
-        guard !Task.isCancelled else {
-          continuation.resume(throwing: CancellationError())
-          return
+  public func assign(_ id: TaskNodeID, to agent: AgentID?) async throws {
+    try await edit { try $0.graph.assign(id, to: agent) }
+  }
+
+  /// Records a manual completion in one transaction, including the reservation check.
+  public func complete(_ id: TaskNodeID, by agent: AgentID) async throws {
+    try await edit {
+      let claim = try $0.graph.claim(id, by: agent)
+      try $0.finish(claim)
+    }
+  }
+
+  public func retry(_ id: TaskNodeID) async throws {
+    try await edit { try $0.graph.retry(id) }
+  }
+
+  // MARK: Worker lifecycle
+
+  /// Registers or replaces an agent's selection for future assignments.
+  public func register(_ agent: TaskAgent, matching query: Query = .all) {
+    agents.removeAll { $0.agent.id == agent.id }
+    agents.append(Registration(agent: agent, query: query))
+    schedule()
+  }
+
+  /// Stops new assignments to this agent. Existing attempts finish normally.
+  public func unregister(_ id: AgentID) {
+    agents.removeAll { $0.agent.id == id }
+  }
+
+  public func start() {
+    enabled = true
+    schedule()
+  }
+
+  /// Cancels workers and waits for them to release unfinished claims.
+  public func stop() async {
+    enabled = false
+    let current = Array(workers.values)
+    for worker in current { worker.cancel() }
+    for worker in current { await worker.value }
+  }
+
+  /// Closes admission, waits for cleanup and persists the last checkpoint.
+  public func shutdown() async throws {
+    if finalized { return }
+    closed = true
+    await stop()
+    await acquire()
+    defer { unlock() }
+    if finalized { return }
+    try await persist(state, force: true)
+    storageError = nil
+    finalized = true
+    for observer in observers.values { observer.finish() }
+    observers.removeAll()
+  }
+
+  private func schedule() {
+    guard enabled, !closed, !writing, storageError == nil,
+      !agents.isEmpty, !graph.readyIDs.isEmpty else { return }
+
+    var types: [ObjectIdentifier: Int] = [:]
+    var counts: [AgentID: Int] = [:]
+    for id in workers.keys {
+      guard let node = graph[id], case .running(let claim) = node.status else { continue }
+      types[node.work.type, default: 0] += 1
+      counts[claim.agentID, default: 0] += 1
+    }
+    var claimed = false
+    for id in graph.readyIDs {
+      guard let node = graph[id], types[node.work.type, default: 0] < node.work.limit,
+        let registration = agents.first(where: {
+          (node.assignee == nil || node.assignee == $0.agent.id)
+            && counts[$0.agent.id, default: 0] < $0.agent.maxConcurrentTasks
+            && $0.query.matches(node)
+        }) else { continue }
+      let agent = registration.agent.id
+      do {
+        let claim = try state.graph.claim(id, by: agent)
+        types[node.work.type, default: 0] += 1
+        counts[agent, default: 0] += 1
+        claimed = true
+        launch(node.work, claim: claim, priority: state.priorities[id])
+      } catch {
+        preconditionFailure("Ready task could not be claimed: \(error)")
+      }
+    }
+    if claimed { publish() }
+  }
+
+  private func launch(_ task: ExecutableTask, claim: TaskClaim, priority: TaskPriority?) {
+    workers[claim.taskID] = Task.detached(priority: priority) { [weak self] in
+      let outcome: Outcome
+      do {
+        try Task.checkCancellation()
+        try await task.run(claim) { [weak self] updated in
+          guard let self else { throw CancellationError() }
+          try await self.checkpoint(claim, updated)
         }
-        let waiter = Waiter(
-          id: requestID, agentID: agentID, matches: matches, continuation: continuation)
-        if let id = graph.readyIDs.first(where: { graph[$0].map(waiter.accepts) == true }) {
-          deliver(id, to: waiter)
-          publish()
-        } else {
-          waiters.append(waiter)
+        outcome = .success
+      } catch {
+        outcome = Task.isCancelled ? .interrupted : .failure(String(describing: error))
+      }
+      // Commit cleanup independently of the worker's cancellation flag.
+      await Task { [weak self] in await self?.resolve(claim, outcome) }.value
+    }
+  }
+
+  private enum Outcome: Sendable {
+    case success, interrupted, failure(String)
+  }
+
+  private func checkpoint(_ claim: TaskClaim, _ updated: ExecutableTask) async throws {
+    await acquire()
+    defer { unlock() }
+    guard !state.cancelling.contains(claim.taskID) else { throw CancellationError() }
+    var next = state
+    try next.graph.save(claim, work: updated)
+    try await commit(next)
+  }
+
+  private func resolve(_ claim: TaskClaim, _ outcome: Outcome) async {
+    await acquire()
+    defer { unlock() }
+    let id = claim.taskID
+    defer { workers.removeValue(forKey: id) }
+    var next = state
+    do {
+      if next.cancelling.contains(id) {
+        try next.graph.release(claim)
+        try next.remove(id)
+      } else {
+        switch outcome {
+        case .success: try next.finish(claim)
+        case .interrupted: try next.graph.release(claim)
+        case .failure(let message): try next.fail(claim, message: message)
         }
       }
-    } onCancel: {
-      Task { await self.cancelRequest(requestID) }
-    }
-
-    // The offer may have won the race with cancelRequest. Return the task
-    // to the next waiter before reporting cancellation to this one.
-    if Task.isCancelled {
-      try release(assignment.claim)
-      throw CancellationError()
-    }
-    return assignment
-  }
-
-  private func cancelRequest(_ id: UUID) {
-    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-    waiters.remove(at: index).continuation.resume(throwing: CancellationError())
-  }
-
-  /// Publish the updated graph after any immediate handoff to a waiting worker.
-  private func offerAndPublish(_ id: TaskNodeID) {
-    offer(id)
-    publish()
-  }
-
-  /// Match just this changed node. Unrelated requests stay suspended.
-  private func offer(_ id: TaskNodeID) {
-    guard !waiters.isEmpty, let node = graph[id], node.isReady,
-      let index = waiters.firstIndex(where: { $0.accepts(node) })
-    else { return }
-    deliver(id, to: waiters.remove(at: index))
-  }
-
-  private func deliver(_ id: TaskNodeID, to waiter: Waiter) {
-    do {
-      let claim = try graph.claim(id, by: waiter.agentID)
-      guard let node = graph[id] else { preconditionFailure("A claim must retain its node") }
-      waiter.continuation.resume(returning: Assignment(claim: claim, node: node))
     } catch {
-      waiter.continuation.resume(throwing: error)
+      preconditionFailure("Lost worker claim: \(error)")
+    }
+
+    do {
+      try await commit(next)
+    } catch {
+      // The effect already ran. Keep the outcome and pause rather than rerunning
+      // it or starting successors from a state that is not yet durable.
+      state = next
+      storageError = error
+      publish()
     }
   }
 }

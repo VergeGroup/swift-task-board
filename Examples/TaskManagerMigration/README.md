@@ -16,7 +16,7 @@ let previous = try await uploads.submit("cover.png")
 
 let handoff = await uploads.moveToBoard()
 let next = try await uploads.submit("audio.m4a")
-let worker = Task { await uploads.run() }
+await uploads.start()
 let board = await handoff.value
 
 // Existing callers can still read their original result.
@@ -25,7 +25,7 @@ if case .legacy(let task) = previous {
 }
 // New callers observe the node on this board.
 if case .queued(let id) = next {
-  for await graph in await board.snapshots() {
+  for await graph in await board.graphs() {
     guard let node = graph[id] else { break }
     switch node.status {
     case .pending, .running: continue
@@ -36,31 +36,30 @@ if case .queued(let id) = next {
 }
 
 // At feature shutdown, stop the worker before handing off or restoring.
-worker.cancel()
-await worker.value
+try await board.shutdown()
 ```
 
 1. Give the queue the **same manager** that accepted earlier uploads. Route all producers through this owner, including retries. If the manager is shared, account for unrelated operations too. A long-lived operation can keep the transition waiting indefinitely.
 2. Call `moveToBoard()` from the feature owner. The actor changes the destination before it can accept another submission. Repeated calls share the same transition. The old manager waits for a snapshot of registrations. Calling this wait from an old operation would make it wait for itself.
 3. Keep the old handles for results and errors. A zero count can still leave cancellation cleanup in progress. `waitForAll()` includes this cleanup and tells you when work has ended. Decide how to handle failures before starting any work that requires an earlier success.
-4. Own one `run()` task for the feature. Cancelling it during the transition leaves new work pending. Await its exit before starting another run. Remove the old dependency once the last feature and any transitive clients no longer need it.
+4. Call `start()` to register the uploader once the previous work drains. Cancelling the registration during the transition leaves new work pending. Call `start()` again to register the worker. Remove the old dependency once the last feature and any transitive clients no longer need it.
 
 ## Check each call site
 
 | Existing behavior | What to check when moving it |
 | --- | --- |
-| `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Filter snapshots by key **and status** because completed nodes remain. Use a Codable domain key for persistence. |
-| `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per agent run. A single worker gives no FIFO guarantee. |
-| `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. Use dependencies only when successors require success. A failed prerequisite blocks them until a successful retry or an explicit edit. |
-| `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Keep latest-request behavior on the manager until the app owns cancellation and stale-result checks. Board removal skips a node and can unblock successors. Releasing a claim does not stop a worker. |
-| `.discardIfBusy` (formerly `.dropIfBusy`) | Keep the manager's atomic admission decision or implement it in a single owner. Reading a snapshot and then inserting can race. A claim protects one node, so duplicate insertions can both run. |
-| Typed task handles, custom modes and `@LocalTask` | Keep the manager for callers relying on those contracts. Agents record an outcome on the graph. The app owns worker lifetime and any typed result storage. |
+| `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Filter snapshots by key **and status** because completed nodes remain. Use stable string keys and `board.count(query:)` for active work. |
+| `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per agent and task type. A single worker gives no FIFO guarantee. |
+| `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. The board mode has the same termination rule. Use explicit graph dependencies when successors require success. A failed prerequisite blocks them until a successful retry or an explicit edit. |
+| `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Use the corresponding board mode or cancellation call. Cancellation is cooperative and cleanup can overlap replacement. Handle stale results at the effect boundary. |
+| `.discardIfBusy` (formerly `.dropIfBusy`) | Use `.discardIfBusy` on the board. A rejected submission throws `CancellationError` at insertion. |
+| Typed task handles and `@LocalTask` | Keep the manager for callers relying on those contracts. Agents record an outcome on the graph. The board owns worker lifetime. The app owns any typed result storage. |
 
 ## Recovery
 
-The switch is one-way for this queue. To pause, cancel and await the worker. Keep the same board and run it again to resume. Before rolling a feature back to the old manager, stop submissions and all workers, then reconcile unfinished nodes against durable application records. Replaying every upload can repeat external effects.
+The switch is one-way for this queue. Use `await board.stop()` to pause. Keep the same board and call `await board.start()` to resume. Before rolling a feature back to the old manager, stop submissions and all workers, then reconcile unfinished nodes against durable application records. Replaying every upload can repeat external effects.
 
-The released manager has no serializable task queue. In-flight closures cannot become board checkpoints. This example routes each submission once in a live process. For crash recovery, [persist the graph](../../README.md#save-and-restore) and use stable operation IDs with an idempotent service. Retain any existing app-owned queue until its records are reconciled.
+The released manager has no serializable task queue. In-flight closures cannot become board checkpoints. This example routes each submission once in a live process. For crash recovery, [submit persistent tasks](../../README.md#resume-from-a-checkpoint) and use stable operation IDs with an idempotent service. Retain any existing app-owned queue until its records are reconciled.
 
 ## Run the checks
 

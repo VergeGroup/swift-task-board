@@ -32,7 +32,7 @@ struct MigrationTests {
 
   @Test func cancellingOrReplacingLegacyWorkLeavesBoardClaimsAlone() async throws {
     let manager = TaskManager()
-    let board = TaskBoard<String, Int>()
+    let board = GraphBoard<String, Int>()
     let id = try await board.insert(key: "refresh", work: 1)
     let claim = try await board.claim(id, by: "agent")
 
@@ -75,7 +75,7 @@ struct MigrationTests {
     await #expect(throws: Offline.self) { try await failed.value }
     #expect(try await next.value == 2)
 
-    let board = TaskBoard<String, Int>()
+    let board = GraphBoard<String, Int>()
     let save = try await board.insert(key: "save", work: 1)
     let publish = try await board.insert(key: "publish", work: 2, dependsOn: [save])
     let first = try await board.claim(save, by: "writer")
@@ -102,11 +102,15 @@ struct MigrationTests {
 
     let queue = UploadQueue(manager: manager) { file in await log.record(file) }
     let handoff = await queue.moveToBoard()
-    _ = try await queue.submit("third")
+    let receipt = try await queue.submit("third")
     await gate.open()
     let board = await handoff.value
     #expect(await log.files == ["first", "second"])
-    #expect(await board.snapshot().nodes.map(\.work) == ["third"])
+    if case .queued(let id) = receipt {
+      #expect(await board.graph.nodes.map(\.id) == [id])
+    } else {
+      Issue.record("Third submission did not reach the board")
+    }
     try await first.value
     #expect(try await second.value == 42)
   }
@@ -138,8 +142,7 @@ struct MigrationTests {
     await cleaning.wait()
 
     let handoff = await queue.moveToBoard()
-    var worker = Task { await queue.run() }
-    defer { worker.cancel() }
+    let registration = Task { await queue.start() }
     #expect(await queue.moveToBoard() == handoff)
     guard case .queued(let id) = try await queue.submit("new") else {
       await cleanup.open()
@@ -147,23 +150,20 @@ struct MigrationTests {
       return
     }
     #expect(await log.files.isEmpty)
-    if stopWorker { worker.cancel() }
+    if stopWorker { registration.cancel() }
     await cleanup.open()
     await #expect(throws: CancellationError.self) { try await old.value }
     let board = await handoff.value
+    await registration.value
     if stopWorker {
-      await worker.value
-      #expect(await board.snapshot()[id]?.status == .pending)
-      worker = Task { await queue.run() }
+      #expect(await board.graph[id]?.status == .pending)
+      await queue.start()
     }
-    for await graph in await board.snapshots() {
-      if graph[id]?.status.isCompleted == true { break }
-    }
-    worker.cancel()
-    await worker.value
+    await board.waitForAll()
+    #expect(await board.graph[id]?.status.isCompleted == true)
     #expect(await log.files == ["cleanup", "new"])
-    #expect(await board.snapshot().nodes.map(\.id) == [id])
-    #expect(await board.waitingCount == 0)
+    #expect(await board.graph.nodes.map(\.id) == [id])
+    try await board.shutdown()
   }
 
   @Test func submissionsRacingTheSwitchAreNeitherLostNorReplayed() async throws {
@@ -190,14 +190,10 @@ struct MigrationTests {
       }
     }
     let board = await queue.moveToBoard().value
-    #expect(Set(await board.snapshot().nodes.map(\.id)) == queued)
-    let worker = Task { await queue.run() }
-    defer { worker.cancel() }
-    for await graph in await board.snapshots() {
-      if graph.nodes.allSatisfy({ $0.status.isCompleted }) { break }
-    }
-    worker.cancel()
-    await worker.value
+    #expect(Set(await board.graph.nodes.map(\.id)) == queued)
+    await queue.start()
+    await board.waitForAll()
+    try await board.shutdown()
     #expect(await log.files.sorted() == files.sorted())
   }
 }

@@ -478,3 +478,34 @@ extension TaskGraph: Codable where Key: Codable, Work: Codable {
     }
   }
 }
+
+extension TaskGraph {
+  /// Restores one retained node in topological order, rebuilding derived readiness.
+  /// Only the package's snapshot reader can supply an existing identity.
+  package mutating func restore(
+    id: TaskNodeID, key: Key, work: Work, dependencies: Set<TaskNodeID>,
+    assignee: AgentID?, status: TaskStatus
+  ) throws {
+    guard entries[id] == nil else { throw TaskGraphError.invalidStatus(id) }
+    for dependency in dependencies where entries[dependency] == nil {
+      throw TaskGraphError.unknownNode(dependency)
+    }
+    let completed = completedCount(in: dependencies)
+    guard status == .pending || completed == dependencies.count else {
+      throw TaskGraphError.unresolvedDependencies(id)
+    }
+    if case .running = status { throw TaskGraphError.invalidStatus(id) }
+    if case .completed(let agent) = status, let assignee, assignee != agent {
+      throw TaskGraphError.assignedToAnotherAgent(id)
+    }
+    append(Node(
+      id: id, key: key, work: work, dependencies: dependencies,
+      assignee: assignee, status: status, completedDependencyCount: completed
+    ))
+  }
+
+  /// Direct outgoing edges used to resolve termination waits independently of success.
+  package func dependents(of id: TaskNodeID) -> Set<TaskNodeID> {
+    successors[id] ?? []
+  }
+}

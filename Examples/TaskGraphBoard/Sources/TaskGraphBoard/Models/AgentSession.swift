@@ -6,12 +6,12 @@ import TaskGraph
 @MainActor @Observable
 final class AgentSession {
   let original: Board
-  let board: TaskBoard<Board.Part, String>
+  let board: GraphBoard<Board.Part, String>
   private var workers: [AgentID: Task<Void, Never>] = [:]
 
   init(_ original: Board) {
     self.original = original
-    board = TaskBoard(graph: original.plan)
+    board = GraphBoard(graph: original.plan)
   }
 
   func isActive(_ id: AgentID) -> Bool { workers[id] != nil }

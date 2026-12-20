@@ -1,8 +1,21 @@
 # Swift Task Board
 
-Define a dependency graph in Swift and let people and automated workers share it. A worker can upload audio and artwork while a person reviews the show notes. Publishing starts only after all three tasks succeed.
+Submit Swift tasks by key, control overlapping work and resume from saved checkpoints. TaskBoard owns the workers. Keep structured concurrency inside each operation. For work that spans lifetimes, model prerequisites in a graph.
 
 [![CI](https://github.com/VergeGroup/swift-task-board/actions/workflows/ci.yml/badge.svg)](https://github.com/VergeGroup/swift-task-board/actions/workflows/ci.yml)
+
+```swift
+import TaskBoard
+
+let board = TaskBoard()
+try await board.task(key: "preview", mode: .cancelExisting) {
+  try await Task.sleep(for: .milliseconds(100))
+  print("Render preview")
+}
+await board.waitForAll()
+```
+
+For example, a production team can upload audio and artwork while a person reviews the notes. Publishing requires all three steps to succeed. Here is the plan as data for the [GraphBoard example](#run-an-agent-and-finish-a-review).
 
 ```swift
 import TaskGraph
@@ -44,18 +57,77 @@ Add the products to your target's dependencies.
 | [TaskGraph](Sources/TaskGraph) | Build, edit, inspect and serialize a graph. This product works independently. |
 | [TaskBoard](Sources/TaskBoard) | Share one graph through an actor, watch snapshots and run agents with bounded concurrency. |
 
+The previous generic `TaskBoard<Key, Work>` is now `GraphBoard<Key, Work>`. Keep importing `TaskBoard` and rename the type at existing graph-driven call sites. The following APIs describe the development branch.
+
+## Submit work
+
+Use `board.task(key:mode:)` for closures or `board.insert(key:mode:task:)` for values conforming to `TransientTask` or `PersistentTask`. The returned `TaskNodeID` identifies one submission. Inspect `await board.graph[id]` or observe `for await graph in await board.graphs()`. The stream starts with the current value and coalesces changes. Completed and failed nodes stay in the graph. Use `await board.count(query: .key("preview"))` for active work.
+
+| Mode | Behavior at submission |
+| --- | --- |
+| `.concurrent` | Start when capacity is available. This is the default. |
+| `.waitForExisting` | Wait for current matches to terminate, including failures. |
+| `.cancelExisting` | Request cancellation of current matches. Cleanup may overlap the new operation. |
+| `.discardIfBusy` | Throw `CancellationError` if any match exists. |
+
+The last three modes match the same string key by default. Supply a query to select other work, for example `.waitForExisting(query: .anyOf(.key("audio"), .key("cover")))`. A custom `TaskBoard.Mode` can count, cancel and wait for matches before calling `enqueue()`. The board applies this decision once. Later arrivals do not extend a wait.
+
+The default agent takes unreserved work. Use `TaskBoard(agents: [])` and `await board.register(TaskAgent(id: "worker"), matching: .key("upload"))` for selective execution. The first eligible agent with spare capacity takes the task. Each task type can limit simultaneous attempts across all agents and keys on one board. Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")` to finish a ready task manually.
+
+Build a `TaskBoard.Graph` with `.persistent(AnyPersistentTask(value))` and `.transient(AnyTransientTask { ... })` when you need success dependencies. Pass it to `try TaskBoard(graph: plan, schema: schema)`, then call `await board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
+
+## Resume from a checkpoint
+
+```swift
+import Foundation
+import TaskBoard
+
+struct Export: PersistentTask {
+  static let typeID = "example.export"
+  static let maxConcurrentTasks = 2
+  var nextPage = 0
+
+  mutating func perform(context: PersistentTaskContext<Self>) async throws {
+    while nextPage < 10 {
+      try Task.checkCancellation()
+      print("Export page", nextPage)
+      nextPage += 1
+      try await context.save(self)
+    }
+  }
+}
+
+func openExports(at url: URL) async throws -> TaskBoard {
+  try await TaskBoard.open(
+    schema: TaskSchema { Export.self },
+    storage: .file(at: url),
+    schemaMismatchPolicy: .discard,
+    onRestorationFailure: { print("Skipped", $0.taskID, $0.error) }
+  )
+}
+```
+
+Open once per destination. On a new request, call `try await board.insert(key: "export", task: Export())`. Opening the same file on a later launch automatically starts pending tasks. Each attempt enters `perform` from the beginning with the last saved value. Use `try await board.retry(id)` for a failed attempt. Deduplicate external effects with stable IDs because a crash can occur between the effect and the save.
+
+- Register every persistent type before inserting it. Keep its ID stable and unique. The default decoder requires an exact version match. Provide `TaskSchema(Export.self) { encoded in ... }` for custom migrations.
+- Supply the mismatch policy explicitly. The board validates all records before scheduling. `.discard` reports incompatible tasks to the optional callback and forwards their prerequisites to successors. `.preconditionFailure` traps on mismatch. Invalid graph structure and file read errors throw.
+- Closures, `TransientTask` values and explicit opt-outs such as `AnyTransientTask(Export())` stay in memory. The last form supports in-memory checkpoints. Omitted tasks pass their prerequisites to durable successors. Only use durable work for a prerequisite that must survive a restart.
+- `try await board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. Use `TaskBoardStorage(load:save:)` for custom storage. Serialize each destination through a single board and avoid calling its mutations from storage closures.
+- The board saves durable submissions before launching work. A failed submission write leaves existing operations intact. If a worker outcome cannot be saved, the board retains it in memory and pauses scheduling. Inspect `await board.storageError` and retry with `try await board.flush()`.
+- `waitForAll()` waits for the active set, including cancellation cleanup. Reserved work, failed prerequisites and storage errors may require intervention. Use `stop()` to interrupt workers cooperatively, `start()` to resume and `try await board.shutdown()` before transferring storage ownership.
+
 ### Migrating from ConcurrencyTaskManager
 
 Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Review cancellation and failure handling first. A graph dependency requires success, while `.waitForExisting` also proceeds after a failure.
 
 ## Run an agent and finish a review
 
-Continue the example above in an asynchronous context. The worker below simulates each operation by printing its name. Replace the print with your own throwing asynchronous operation.
+Use the generic `GraphBoard` when your app provides the worker loop and stores plain data. Continue the episode example in an asynchronous context. The worker below simulates each operation by printing its name. Replace the print with your own throwing asynchronous operation.
 
 ```swift
 import TaskBoard
 
-let board = TaskBoard(graph: episode)
+let board = GraphBoard(graph: episode)
 let worker = Task {
   let agent = TaskAgent(id: "studio", maxConcurrentTasks: 2)
   await agent.run(on: board) { node, context in
@@ -119,7 +191,7 @@ assert(plan.readyIDs == [review])
 Use the same `TaskGraph<Key, Work>.Query` for graph reads, dependencies and worker filters. The board resolves a dependency query and inserts the node in one actor turn.
 
 ```swift
-let board = TaskBoard<String, String>()
+let board = GraphBoard<String, String>()
 try await board.insert(key: "upload", work: "cover.png")
 try await board.insert(key: "review", work: "Check notes", assignee: "editor")
 
@@ -143,25 +215,25 @@ let needsAttention = graph.contains(matching: .failed)
 
 Combine `.all`, `.key(_:)`, `.assigned(to:)`, `.pending`, `.ready`, `.running`, `.completed` and `.failed` with `.anyOf` or `.allOf`. Use `.matching { $0.work.hasSuffix(".png") }` for custom conditions. Keep predicates fast and dependent only on the supplied node.
 
-## Save and restore
+## Save and restore a GraphBoard
 
 Inside an agent operation, call `try await context.save(updatedWork)` to update that task's payload in memory. Use value-type payloads to keep snapshots independent. When the key and payload conform to `Codable`, your app can persist the graph with a single writer.
 
 ```swift
 import Foundation
 
-func save(_ board: TaskBoard<String, String>, to url: URL) async throws {
+func save(_ board: GraphBoard<String, String>, to url: URL) async throws {
   let data = try JSONEncoder().encode(await board.snapshot())
   try data.write(to: url, options: .atomic)
 }
 
-func restore(from url: URL) throws -> TaskBoard<String, String> {
+func restore(from url: URL) throws -> GraphBoard<String, String> {
   let graph = try JSONDecoder().decode(TaskGraph<String, String>.self, from: Data(contentsOf: url))
-  return TaskBoard(restoring: graph)
+  return GraphBoard(restoring: graph)
 }
 ```
 
-Once the original workers have stopped, `TaskBoard(restoring:)` returns interrupted work to pending and invalidates old claims. It preserves payloads, assignments, failures and completions. Start new agents and read `node.work` to continue from the last checkpoint. `TaskBoard(graph:)` keeps existing claims valid.
+Once the original workers have stopped, `GraphBoard(restoring:)` returns interrupted work to pending and invalidates old claims. It preserves payloads, assignments, failures and completions. Start new agents and read `node.work` to continue from the last checkpoint. `GraphBoard(graph:)` keeps existing claims valid.
 
 A board coordinates trusted participants within one process. Participant IDs are caller-supplied and snapshots expose active claims. Separate boards do not synchronize through a saved file. External effects may repeat if the process exits before a durable checkpoint. Use stable operation IDs when those effects need deduplication.
 

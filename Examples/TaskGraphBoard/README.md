@@ -37,4 +37,4 @@ You can also start on an empty board. During a session, choose **You** beside th
 
 **Save** (⌘S) stores the graph, assignments, progress and selection locally, including during a session. Outside a session, **Restore** (⌘R) retrieves the latest explicit save, even after relaunching into an empty board. Interrupted tasks return to pending. Completed tasks retain the name of the person or agent who finished them. **Undo** (⌘Z) rolls back one board change, including a deletion, reset or restore.
 
-[Board](Sources/TaskGraphBoard/Models/Board.swift) keeps the full graph, including completed tasks and their edges. [AgentSession](Sources/TaskGraphBoard/Models/AgentSession.swift) shares it through a single `TaskBoard`. The UI subscribes to snapshots. Workers request tasks directly through `TaskAgent`.
+[Board](Sources/TaskGraphBoard/Models/Board.swift) keeps the full graph, including completed tasks and their edges. [AgentSession](Sources/TaskGraphBoard/Models/AgentSession.swift) shares it through a single `GraphBoard`. The UI subscribes to snapshots. Workers request tasks directly through `TaskAgent`.

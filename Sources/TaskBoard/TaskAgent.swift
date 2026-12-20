@@ -6,7 +6,7 @@ import TaskGraph
 /// Returning normally from the agent's operation completes the task.
 public struct TaskContext<Key: Sendable, Work: Sendable>: Sendable {
   public let claim: TaskClaim
-  fileprivate let board: TaskBoard<Key, Work>
+  fileprivate let board: GraphBoard<Key, Work>
 
   /// Records work so another attempt can continue from this checkpoint.
   ///
@@ -53,7 +53,7 @@ public struct TaskAgent: Sendable {
 
   /// Performs matching work as it becomes ready, respecting reservations.
   public func run<Key, Work>(
-    on board: TaskBoard<Key, Work>,
+    on board: GraphBoard<Key, Work>,
     matching query: TaskGraph<Key, Work>.Query,
     perform: @escaping @Sendable (TaskGraph<Key, Work>.Node, TaskContext<Key, Work>) async throws -> Void
   ) async {
@@ -67,7 +67,7 @@ public struct TaskAgent: Sendable {
   /// the operation. Throw on cancellation to release unfinished work.
   /// Other errors leave the task failed until someone explicitly retries it.
   public func run<Key, Work>(
-    on board: TaskBoard<Key, Work>,
+    on board: GraphBoard<Key, Work>,
     matching matches: @escaping @Sendable (TaskGraph<Key, Work>.Node) -> Bool = { _ in true },
     perform: @escaping @Sendable (TaskGraph<Key, Work>.Node, TaskContext<Key, Work>) async throws -> Void
   ) async {

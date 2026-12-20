@@ -4,15 +4,21 @@ import TaskGraph
 
 /// One person and one agent share a board. Publishing needs both branches.
 private struct TaskBoardPreview: View {
-  private static let plan = TaskGraph<String, String> {
+  private static let plan = TaskBoard.Graph {
     Parallel {
-      Step(key: "review", work: "Review notes", assignee: "You")
-      Step(key: "cover", work: "Upload cover")
+      Step(key: "Review notes", work: .transient(AnyTransientTask {}), assignee: "You")
+      Step(key: "Upload cover", work: simulatedWork)
     }
-    Step(key: "publish", work: "Publish episode")
+    Step(key: "Publish episode", work: simulatedWork)
   }
 
-  @State private var board = TaskBoard(graph: plan)
+  private static let simulatedWork = ExecutableTask.transient(AnyTransientTask {
+    try await Task.sleep(for: .seconds(2))
+  })
+
+  @State private var session = UUID()
+  @State private var board: TaskBoard?
+  @State private var failure: String?
   @State private var graph = plan
 
   var body: some View {
@@ -20,19 +26,20 @@ private struct TaskBoardPreview: View {
       HStack {
         Text("Task Board").font(.headline)
         Spacer()
-        Button("Reset") { board = TaskBoard(graph: Self.plan) }
+        Button("Reset") { session = UUID() }
       }
+      if let failure { Text(failure).foregroundStyle(.red) }
       Divider()
       ForEach(graph.nodes) { node in
         HStack {
-          Text(node.work)
+          Text(node.key)
           Spacer()
           switch node.status {
           case .pending where node.isReady && node.assignee == "You":
             Button("Complete") {
               Task { [board] in
-                guard let claim = try? await board.claim(node.id, by: "You") else { return }
-                try? await board.finish(claim)
+                do { try await board?.complete(node.id, by: "You") }
+                catch { failure = String(describing: error) }
               }
             }
           case .pending:
@@ -49,12 +56,19 @@ private struct TaskBoardPreview: View {
     }
     .padding()
     .frame(maxWidth: 360)
-    .task(id: ObjectIdentifier(board)) { [board] in
-      for await snapshot in await board.snapshots() { graph = snapshot }
-    }
-    .task(id: ObjectIdentifier(board)) { [board] in
-      await TaskAgent(id: "Agent").run(on: board) { _, _ in
-        try await Task.sleep(for: .seconds(2))
+    .task(id: session) {
+      do {
+        failure = nil
+        let current = try TaskBoard(graph: Self.plan, agents: [.init(id: "Agent")])
+        board = current
+        await current.start()
+        for await update in await current.graphs() {
+          if Task.isCancelled { break }
+          graph = update
+        }
+        try await current.shutdown()
+      } catch {
+        failure = String(describing: error)
       }
     }
   }

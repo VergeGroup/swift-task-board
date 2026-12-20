@@ -6,7 +6,7 @@ import Testing
 /// Runs the public agent loop against a live board, including human intervention.
 @Suite struct TaskAgentTests {
   private typealias Graph = TaskGraph<String, Int>
-  private typealias Board = TaskBoard<String, Int>
+  private typealias Board = GraphBoard<String, Int>
 
   /// Waits for a visible change without relying on scheduling delays.
   private func wait(

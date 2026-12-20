@@ -4,7 +4,7 @@ import Testing
 
 /// Verifies that edits and observation work even when the board is otherwise idle.
 @Suite struct TaskBoardTests {
-  private typealias Board = TaskBoard<String, Int>
+  private typealias Board = GraphBoard<String, Int>
 
   @Test func observersSeeTheSameLatestStateWithoutCompetingForWork() async throws {
     let board = Board()

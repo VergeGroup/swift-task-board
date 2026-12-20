@@ -4,7 +4,7 @@ import Testing
 
 /// Observes individual requests rather than inferring delivery from the graph alone.
 @Suite struct TaskBoardContentionTests {
-  private typealias Board = TaskBoard<String, Int>
+  private typealias Board = GraphBoard<String, Int>
 
   /// Collects replies so a missing resume fails a bounded wait instead of hanging the suite.
   private actor Replies {

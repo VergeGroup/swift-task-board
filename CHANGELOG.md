@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking change** — Rename the generic `TaskBoard<Key, Work>` to `GraphBoard<Key, Work>`. The module name and graph APIs stay the same.
+- **TaskBoard** owns workers and supports keyed submission modes, queries, reservations and per-type concurrency limits.
+- **Persistence** adds resumable tasks, transient closures, versioned schemas, explicit mismatch policies and app-defined storage.
+- The SwiftUI preview and TaskManager migration example now use board-owned execution.
+
 ## 1.0.0
 
 The first standalone release of Swift Task Board. Build a graph once and let people and concurrent workers advance it together.

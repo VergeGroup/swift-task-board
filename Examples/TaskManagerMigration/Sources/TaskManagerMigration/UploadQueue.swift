@@ -7,8 +7,6 @@ import TaskGraph
 /// The old manager belongs exclusively to this queue. The board stays private
 /// until every previously accepted upload has returned, including cleanup.
 actor UploadQueue {
-  typealias Board = TaskBoard<String, String>
-
   /// Where the caller can observe the outcome of one submission.
   enum Receipt: Sendable {
     case legacy(Task<Void, Error>)
@@ -16,9 +14,9 @@ actor UploadQueue {
   }
 
   private let manager: TaskManager
-  private let board = Board()
+  private let board = TaskBoard(agents: [])
   private let upload: @Sendable (String) async throws -> Void
-  private var handoff: Task<Board, Never>?
+  private var handoff: Task<TaskBoard, Never>?
 
   /// Takes over a feature's manager, including work it already accepted.
   ///
@@ -32,7 +30,9 @@ actor UploadQueue {
   /// Registers each file with exactly one scheduler.
   func submit(_ file: String) async throws -> Receipt {
     if handoff != nil {
-      return .queued(try await board.insert(key: "uploads", work: file))
+      return .queued(try await board.task(key: "uploads") { [upload] in
+        try await upload(file)
+      })
     }
     // No suspension between choosing the manager and registering the upload.
     return .legacy(manager.task(key: "uploads", mode: .concurrent) { [upload] in
@@ -44,7 +44,7 @@ actor UploadQueue {
   ///
   /// Await its value from outside any managed upload. Termination does not
   /// imply success. Callers keep their original handles to inspect errors.
-  func moveToBoard() -> Task<Board, Never> {
+  func moveToBoard() -> Task<TaskBoard, Never> {
     if let handoff { return handoff }
     // Close admission in this actor turn. New requests can queue immediately,
     // but the board is unavailable to workers until the old uploads return.
@@ -56,15 +56,10 @@ actor UploadQueue {
     return transition
   }
 
-  /// Runs the new worker until its owning Swift task is cancelled.
-  ///
-  /// Stopping the worker leaves the queue on the board. Call this method
-  /// again after the previous run exits to resume pending uploads.
-  func run() async {
+  /// Waits for the old queue to drain. The board owns the new worker.
+  func start() async {
     let ready = await moveToBoard().value
     guard !Task.isCancelled else { return }
-    await TaskAgent(id: "uploader").run(on: ready) { [upload] node, _ in
-      try await upload(node.work)
-    }
+    await ready.register(TaskAgent(id: "uploader"))
   }
 }

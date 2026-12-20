@@ -5,7 +5,7 @@ import Testing
 /// Exercises dependency selection and live worker filters on the same board.
 @Suite(.timeLimit(.minutes(1)))
 struct TaskBoardQueryTests {
-  private typealias Board = TaskBoard<String, Int>
+  private typealias Board = GraphBoard<String, Int>
 
   @Test func allCurrentMatchesMustSucceedButLaterArrivalsDoNotBlock() async throws {
     let board = Board()
