@@ -75,6 +75,31 @@ public struct TaskGraph<Key, Work> {
   /// Nodes stay in insertion order until a dependency edit requires reordering.
   public var nodes: [Node] { order.compactMap { entries[$0] } }
 
+  /// Returns current matches in the same topological order as `nodes`.
+  public func nodes(matching query: Query) -> [Node] {
+    order.compactMap { id in
+      guard let node = entries[id], query.matches(node) else { return nil }
+      return node
+    }
+  }
+
+  /// Resolves a selection to stable node identities.
+  public func ids(matching query: Query) -> Set<TaskNodeID> {
+    var result: Set<TaskNodeID> = []
+    for node in entries.values where query.matches(node) { result.insert(node.id) }
+    return result
+  }
+
+  /// Counts matches without building an array of nodes.
+  public func count(matching query: Query) -> Int {
+    entries.values.reduce(into: 0) { if query.matches($1) { $0 += 1 } }
+  }
+
+  /// Stops searching as soon as a node matches.
+  public func contains(matching query: Query) -> Bool {
+    entries.values.contains(where: query.matches)
+  }
+
   /// Groups nodes by dependency depth, preserving their order within each layer.
   ///
   /// Each node sits one layer after its deepest prerequisite. Layers preserve

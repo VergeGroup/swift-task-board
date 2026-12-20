@@ -9,6 +9,7 @@ import TaskGraph
 public actor TaskBoard<Key: Sendable, Work: Sendable> {
   public typealias Graph = TaskGraph<Key, Work>
   public typealias Node = Graph.Node
+  public typealias Query = Graph.Query
 
   private var graph: Graph
   private var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
@@ -67,30 +68,45 @@ public actor TaskBoard<Key: Sendable, Work: Sendable> {
     key: Key, work: Work, dependsOn dependencies: Set<TaskNodeID> = [], assignee: AgentID? = nil
   ) throws -> TaskNodeID {
     let id = try graph.insert(key: key, work: work, dependsOn: dependencies, assignee: assignee)
-    offer(id)
-    publish()
+    offerAndPublish(id)
+    return id
+  }
+
+  /// Resolves prerequisites and inserts the task in the same actor turn.
+  ///
+  /// Later matches do not extend the wait. If nothing matches, the new task
+  /// can be claimed immediately.
+  @discardableResult
+  public func insert(
+    key: Key, work: Work, dependsOn query: Query, assignee: AgentID? = nil
+  ) throws -> TaskNodeID {
+    let id = try graph.insert(key: key, work: work, dependsOn: query, assignee: assignee)
+    offerAndPublish(id)
     return id
   }
 
   /// Reserves work for a person or agent. Pass `nil` to open it to everyone.
   public func assign(_ id: TaskNodeID, to assignee: AgentID?) throws {
     try graph.assign(id, to: assignee)
-    offer(id)
-    publish()
+    offerAndPublish(id)
   }
 
   /// Replaces pending work and checks whether it now matches a waiting worker.
   public func update(_ id: TaskNodeID, work: Work) throws {
     try graph.update(id, work: work)
-    offer(id)
-    publish()
+    offerAndPublish(id)
   }
 
   /// Replaces the prerequisites of pending work.
   public func setDependencies(_ dependencies: Set<TaskNodeID>, for id: TaskNodeID) throws {
     try graph.setDependencies(dependencies, for: id)
-    offer(id)
-    publish()
+    offerAndPublish(id)
+  }
+
+  /// Replaces prerequisites with current matches except the target, rejecting cycles.
+  public func setDependencies(_ query: Query, for id: TaskNodeID) throws {
+    try graph.setDependencies(query, for: id)
+    offerAndPublish(id)
   }
 
   /// Removes a task and passes its prerequisites to its successors.
@@ -123,6 +139,11 @@ public actor TaskBoard<Key: Sendable, Work: Sendable> {
     try await nextAssignment(for: agentID, matching: matches).claim
   }
 
+  /// Waits for a ready, eligible node matching the query, including future arrivals.
+  public func claimNext(for agentID: AgentID, matching query: Query) async throws -> TaskClaim {
+    try await claimNext(for: agentID, matching: query.matches)
+  }
+
   /// Saves a checkpoint in the graph without releasing this claim.
   public func save(_ claim: TaskClaim, work: Work) throws {
     try graph.save(claim, work: work)
@@ -139,8 +160,7 @@ public actor TaskBoard<Key: Sendable, Work: Sendable> {
   /// Returns unfinished work to the board, preserving its reservation and last checkpoint.
   public func release(_ claim: TaskClaim) throws {
     try graph.release(claim)
-    offer(claim.taskID)
-    publish()
+    offerAndPublish(claim.taskID)
   }
 
   /// Records a failure. Dependents wait until the task is retried and completed.
@@ -152,8 +172,7 @@ public actor TaskBoard<Key: Sendable, Work: Sendable> {
   /// Makes failed work available for another attempt.
   public func retry(_ id: TaskNodeID) throws {
     try graph.retry(id)
-    offer(id)
-    publish()
+    offerAndPublish(id)
   }
 
   // MARK: Matching
@@ -216,6 +235,12 @@ public actor TaskBoard<Key: Sendable, Work: Sendable> {
   private func cancelRequest(_ id: UUID) {
     guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
     waiters.remove(at: index).continuation.resume(throwing: CancellationError())
+  }
+
+  /// Publish the updated graph after any immediate handoff to a waiting worker.
+  private func offerAndPublish(_ id: TaskNodeID) {
+    offer(id)
+    publish()
   }
 
   /// Match just this changed node. Unrelated requests stay suspended.

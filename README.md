@@ -114,6 +114,35 @@ assert(plan.readyIDs == [review])
 - `finish(claim)` checks the attempt and retains the task and its edges. `finish(id)` is a structural edit for a disposable plan. It removes a ready node without checking its assignee.
 - `cancel(id)` skips a pending or failed node and passes its prerequisites to its successors. The shared board calls this edit `remove(_:)`.
 
+## Select work with a query
+
+Use the same `TaskGraph<Key, Work>.Query` for graph reads, dependencies and worker filters. The board resolves a dependency query and inserts the node in one actor turn.
+
+```swift
+let board = TaskBoard<String, String>()
+try await board.insert(key: "upload", work: "cover.png")
+try await board.insert(key: "review", work: "Check notes", assignee: "editor")
+
+let publish = try await board.insert(
+  key: "publish", work: "Publish episode",
+  dependsOn: .anyOf(.key("upload"), .key("review"))
+)
+
+// This later upload does not delay publication.
+try await board.insert(key: "upload", work: "bonus.png")
+
+let graph = await board.snapshot()
+let reviews = graph.nodes(matching: .allOf(.ready, .assigned(to: "editor")))
+let uploads = graph.count(matching: .key("upload"))
+let needsAttention = graph.contains(matching: .failed)
+```
+
+**Dependencies** wait for every node selected at insertion, even when using `.anyOf`. Completed matches already satisfy their edges. Failed matches block until resolved. An empty selection allows immediate execution. Only the selected IDs are saved. To re-evaluate explicitly, use `try await board.setDependencies(.key("upload"), for: publish)` while publication is pending. This replaces all prerequisites, excludes the target itself and rejects cycles.
+
+**Worker filters** apply to future arrivals too. Use `matching: .key("upload")` with `agent.run(on:matching:perform:)` or `board.claimNext(for:matching:)`. Workers only receive ready work they are eligible to claim. A reservation and an active claim are separate, so `.assigned(to:)` tests the reservation.
+
+Combine `.all`, `.key(_:)`, `.assigned(to:)`, `.pending`, `.ready`, `.running`, `.completed` and `.failed` with `.anyOf` or `.allOf`. Use `.matching { $0.work.hasSuffix(".png") }` for custom conditions. Keep predicates fast and dependent only on the supplied node.
+
 ## Save and restore
 
 Inside an agent operation, call `try await context.save(updatedWork)` to update that task's payload in memory. Use value-type payloads to keep snapshots independent. When the key and payload conform to `Codable`, your app can persist the graph with a single writer.

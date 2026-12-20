@@ -51,6 +51,15 @@ public struct TaskAgent: Sendable {
     self.maxConcurrentTasks = maxConcurrentTasks
   }
 
+  /// Performs matching work as it becomes ready, respecting reservations.
+  public func run<Key, Work>(
+    on board: TaskBoard<Key, Work>,
+    matching query: TaskGraph<Key, Work>.Query,
+    perform: @escaping @Sendable (TaskGraph<Key, Work>.Node, TaskContext<Key, Work>) async throws -> Void
+  ) async {
+    await run(on: board, matching: query.matches, perform: perform)
+  }
+
   /// Performs eligible tasks until the caller cancels this run.
   ///
   /// The board applies reservations before testing `matches`. A successful
