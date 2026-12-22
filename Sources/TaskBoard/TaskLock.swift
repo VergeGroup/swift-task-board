@@ -6,12 +6,19 @@ typealias TaskLock<State: Sendable> = OSAllocatedUnfairLock<State>
 #else
 import Synchronization
 
-/// The Swift standard library provides the same locking contract on Linux and Windows.
-typealias TaskLock<State: Sendable> = Mutex<State>
+/// Shares one mutex across the board's commands and cancellation handlers.
+/// The lock owns its noncopyable storage for the lifetime of the shared state.
+final class TaskLock<State: Sendable>: Sendable {
+  private let mutex: Mutex<State>
 
-extension Mutex where Value: Sendable {
-  init(initialState: Value) {
-    self.init(initialState)
+  init(initialState: State) {
+    mutex = Mutex(initialState)
+  }
+
+  func withLock<Result: Sendable>(
+    _ body: @Sendable (inout State) throws -> Result
+  ) rethrows -> Result {
+    try mutex.withLock { try body(&$0) }
   }
 }
 #endif

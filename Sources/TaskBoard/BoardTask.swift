@@ -78,9 +78,9 @@ private struct Operation: Sendable {
   ) {
     self.type = ObjectIdentifier(type)
     limit = T.maxConcurrentTasks
-    bind = { environment in
+    bind = { @Sendable environment -> Attempt? in
       guard let dependencies = environment.resolve(T.Dependencies.self) else { return nil }
-      return { claim, save in
+      return { @Sendable claim, save in
         try await perform(.init(claim: claim, dependencies: dependencies), save)
       }
     }
