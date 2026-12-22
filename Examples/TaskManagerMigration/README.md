@@ -12,28 +12,16 @@ This [example package](Package.swift) uses both libraries in the same target. It
 let uploads = UploadQueue(manager: existingUploadManager) { file in
   try await client.upload(file)
 }
-let previous = try await uploads.submit("cover.png")
+let previous = await uploads.submit("cover.png")
 
 let handoff = await uploads.moveToBoard()
-let next = try await uploads.submit("audio.m4a")
+let next = await uploads.submit("audio.m4a")
 await uploads.start()
 let board = await handoff.value
 
-// Existing callers can still read their original result.
-if case .legacy(let task) = previous {
-  print(await task.result)
-}
-// New callers observe the node on this board.
-if case .queued(let id) = next {
-  for await graph in await board.graphs() {
-    guard let node = graph[id] else { break }
-    switch node.status {
-    case .pending, .running: continue
-    case .failed, .completed: print(node.status)
-    }
-    break
-  }
-}
+// Both calls returned Task<Void, Error>. Keep using the same result API.
+try await previous.value
+try await next.value
 
 // At feature shutdown, stop the worker before handing off or restoring.
 try await board.shutdown()
@@ -51,13 +39,14 @@ try await board.shutdown()
 | `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Filter snapshots by key **and status** because completed nodes remain. Use stable string keys and `board.count(query:)` for active work. |
 | `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per runner and task type. A single worker gives no FIFO guarantee. |
 | `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. The board mode has the same termination rule. Use explicit graph dependencies when successors require success. A failed prerequisite blocks them until a successful retry or an explicit edit. |
-| `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Use the corresponding board mode or cancellation call. Cancellation is cooperative and cleanup can overlap replacement. Handle stale results at the effect boundary. |
-| `.discardIfBusy` (formerly `.dropIfBusy`) | Use `.discardIfBusy` on the board. A rejected submission throws `CancellationError` at insertion. |
-| Typed task handles and `@LocalTask` | Keep the manager for callers relying on those contracts. Runners record an outcome on the graph. The board owns worker lifetime. The app owns any typed result storage. |
+| `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Use the corresponding board mode or `board.cancel(key:)`. Await the request’s `.value` to check the write. Cancellation is cooperative and cleanup can overlap replacement. Handle stale results at the effect boundary. |
+| `.discardIfBusy` (formerly `.dropIfBusy`) | Use `.discardIfBusy` on the board. A rejected closure throws `CancellationError` through its handle. An awaited `insert` throws at registration. |
+| Typed task handles | Both `manager.task` and `board.task` return `Task<Value, Error>` synchronously. Await `.value` for the result or call `.cancel()` for this submission only. A graph read immediately after submission can still show the previous commit. Use `try await board.insert` for a committed node ID. |
+| `@LocalTask` | Keep the manager for callers relying on this property wrapper. |
 
 ## Recovery
 
-The switch is one-way for this queue. Use `await board.stop()` to pause. Keep the same board and call `await board.start()` to resume. Before rolling a feature back to the old manager, stop submissions and all workers, then reconcile unfinished nodes against durable application records. Replaying every upload can repeat external effects.
+The switch is one-way for this queue. Use `await board.stop()` to pause. Keep the same board and call `board.start()` to resume. Before rolling a feature back to the old manager, stop submissions and all workers, then reconcile unfinished nodes against durable application records. Replaying every upload can repeat external effects.
 
 The released manager has no serializable task queue. In-flight closures cannot become board checkpoints. This example routes each submission once in a live process. For crash recovery, [submit persistent tasks](../../README.md#resume-from-a-checkpoint) and use stable operation IDs with an idempotent service. Retain any existing app-owned queue until its records are reconciled.
 

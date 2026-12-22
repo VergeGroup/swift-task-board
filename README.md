@@ -8,11 +8,12 @@ Submit Swift tasks by key, control overlapping work and resume from saved checkp
 import TaskBoard
 
 let board = TaskBoard()
-try await board.task(key: "preview", mode: .cancelExisting) {
+let preview = board.task(key: "preview", mode: .cancelExisting) {
   try await Task.sleep(for: .milliseconds(100))
-  print("Render preview")
+  return "Rendered"
 }
-await board.waitForAll()
+let status = try await preview.value
+print(status)
 ```
 
 For example, a production team can upload audio and artwork while a person reviews the notes. Publishing requires all three steps to succeed. Here is the plan as data for the [GraphBoard example](#run-a-worker-and-finish-a-review).
@@ -55,13 +56,25 @@ Add the products to your target's dependencies.
 | Product | Use it for |
 | --- | --- |
 | [TaskGraph](Sources/TaskGraph) | Build, edit, inspect and serialize a graph. This product works independently. |
-| [TaskBoard](Sources/TaskBoard) | Share one graph through an actor, watch snapshots and run tasks with typed dependencies and bounded concurrency. |
+| [TaskBoard](Sources/TaskBoard) | Submit work to a Sendable board, observe its graph and run tasks with typed dependencies and bounded concurrency. |
 
-The previous generic `TaskBoard<Key, Work>` is now `GraphBoard<Key, Work>`. Keep importing `TaskBoard` and rename the type at existing graph-driven call sites. The following APIs describe the development branch.
+Use `TaskBoard` when the board owns execution. Use the lower-level `GraphBoard<Key, Work>` actor to coordinate external workers on a graph of plain values.
 
 ## Submit work
 
-Use `board.task(key:mode:)` for closures or `board.insert(key:mode:task:)` for values conforming to `TransientTask` or `PersistentTask`. The returned `TaskNodeID` identifies one submission. Inspect `await board.graph[id]` or observe `for await graph in await board.graphs()`. The stream starts with the current value and coalesces changes. Completed and failed nodes stay in the graph. Use `await board.count(query: .key("preview"))` for active work.
+Choose the result that the caller needs.
+
+| Call | What you get |
+| --- | --- |
+| `let job = board.task(key: "preview") { ... }` | A `Task<Value, Error>` immediately. `try await job.value` returns the closure result or throws the original admission, storage or execution error. |
+| `let id = try await board.insert(key: "preview") { ... }` | The committed `TaskNodeID`. Use this form for graph editing, manual review and tasks defined as structs. |
+| `let request = board.cancel(key: "preview")` | A queued cancellation. `try await request.value` confirms the change, including any required save. Running work may still be cleaning up. |
+
+The board accepts commands synchronously and processes them in order with a single asynchronous trampoline. A suspended save leaves the last committed graph available to readers. Each command evaluates its mode against the previous committed result. A failed replacement leaves the original task intact. The runners execute eligible work concurrently.
+
+Read `board.graph[id]` or `board.count(query: .key("preview"))` synchronously. A newly queued command may still be awaiting commitment. Observe changes with `for await graph in board.graphs()`. Each stream starts with the current graph and coalesces updates. Completed and failed nodes remain in the graph. A count includes only active registrations.
+
+Call `job.cancel()` to target that submission, even when other jobs share its key. The job waits for cooperative cleanup before reporting cancellation. A failed job keeps its error after a graph retry. Only the handle carries the typed result. Use `await board.waitForAll()` to wait for the work accepted through this point in the queue, including cancellation cleanup. Later submissions do not extend the wait.
 
 | Mode | Behavior at submission |
 | --- | --- |
@@ -72,9 +85,9 @@ Use `board.task(key:mode:)` for closures or `board.insert(key:mode:task:)` for v
 
 The last three modes match the same string key by default. Supply a query to select other work, for example `.waitForExisting(query: .anyOf(.key("audio"), .key("cover")))`. A custom `TaskBoard.Mode` can count, cancel and wait for matches before calling `enqueue()`. The board applies this decision once. Later arrivals do not extend a wait.
 
-Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")` to finish a ready task manually. The default runner accepts unreserved work with no runtime dependencies. Start with `TaskBoard(runners: [])` to control every assignment yourself.
+Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")` to finish a ready task manually. A closure that returns a non-Void value must run to supply its result. Both people and automated runners use `RunnerID` from `TaskGraph`. The default runner accepts unreserved work with no runtime dependencies. Start with `TaskBoard(runners: [])` to control every assignment yourself.
 
-Build a `TaskBoard.Graph` with `.persistent(AnyPersistentTask(value))` and `.transient(AnyTransientTask { ... })` when you need success dependencies. Pass it to `try TaskBoard(graph: plan, schema: schema)`, then call `await board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
+Build a `TaskBoard.Graph` with `.persistent(AnyPersistentTask(value))` and `.transient(AnyTransientTask { ... })` when you need success dependencies. Pass it to `try TaskBoard(graph: plan, schema: schema)`, then call `board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
 
 ## Provide dependencies with a TaskRunner
 
@@ -116,21 +129,22 @@ let runner = TaskRunner(id: "studio", maxConcurrentTasks: 2) {
   Upload.Dependencies(send: { print("Sending", $0) })
   Log()
 }
-await board.register(runner)
+board.register(runner)
 try await board.insert(key: "refresh", task: Refresh())
-try await board.task(key: "report", dependencies: Log.self) { log in
+let report = board.task(key: "report", dependencies: Log.self) { log in
   await log.record("Queued upload and refresh")
 }
+try await report.value
 await board.waitForAll()
 await board.unregister(runner.id)
 ```
 
 - Declare a nested `Dependencies` or share a type with `typealias`. Omit it to use `Void`, which every runner provides. Register each type once per runner. Two distinct structs with identical fields are different types.
 - The task receives only its requested value and can read `context.runnerID`. The schema decodes the task independently of runner availability. A retry binds the current runner's value. The registry and services stay in memory.
-- Assignment, the runner's query and the dependency type must all match. The first eligible runner in registration order gets the claim. Use `await board.register(runner, matching: .key("cover"))` to restrict a runner. Use per-account boards or explicit reservations when the same dependency type could represent different accounts.
+- Assignment, the runner's query and the dependency type must all match. The first eligible runner in registration order gets the claim. Use `board.register(runner, matching: .key("cover"))` to restrict a runner. Use per-account boards or explicit reservations when the same dependency type could represent different accounts.
 - The runner limits simultaneous attempts on that board. A task type's `maxConcurrentTasks` applies across all keys and runners on that board.
 - `await board.unregister(runner.id)` stops new assignments immediately and waits for the runner's current operations and their outcome writes. Success and failure take their usual paths. A pending task can run on another compatible runner. Explicit task cancellation, board stop and shutdown can still interrupt work.
-- `await board.runnerStatus(runner.id)` returns `.active`, `.draining` or `nil`. Concurrent unregister calls wait for the same drain. Call from outside the runner's own tasks. A long-lived task can delay removal indefinitely. Registration returns `false` for a closed board or an active or draining ID. To change a runner's services, unregister it first.
+- `board.runnerStatus(runner.id)` returns `.active`, `.draining` or `nil`. Concurrent unregister calls wait for the same drain. Call from outside the runner's own tasks. A long-lived task can delay removal indefinitely. Registration returns `false` for a closed board or an active or draining ID. To change a runner's services, unregister it first.
 
 ## Resume from a checkpoint
 
@@ -168,9 +182,9 @@ Open once per destination. On a new request, call `try await board.insert(key: "
 - Register every persistent type before inserting it. Keep its ID stable and unique. The default decoder requires an exact version match. Provide `TaskSchema(Export.self) { encoded in ... }` for custom migrations.
 - Supply the mismatch policy explicitly. The board validates all records before scheduling. `.discard` reports incompatible tasks to the optional callback and forwards their prerequisites to successors. `.preconditionFailure` traps on mismatch. Invalid graph structure and file read errors throw.
 - Closures, `TransientTask` values and explicit opt-outs such as `AnyTransientTask(Export())` stay in memory. The last form supports in-memory checkpoints. Omitted tasks pass their prerequisites to durable successors. Only use durable work for a prerequisite that must survive a restart.
-- `try await board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. Use `TaskBoardStorage(load:save:)` for custom storage. Serialize each destination through a single board and avoid calling its mutations from storage closures.
-- The board saves durable submissions before launching work. A failed submission write leaves existing operations intact. If a worker outcome cannot be saved, the board retains it in memory and pauses scheduling. Inspect `await board.storageError` and retry with `try await board.flush()`.
-- `waitForAll()` waits for the active set, including cancellation cleanup. Reserved work, missing runners, failed prerequisites and storage errors may require intervention. Use `stop()` to interrupt workers cooperatively, `start()` to resume and `try await board.shutdown()` before transferring storage ownership.
+- `try board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. Use `TaskBoardStorage(load:save:)` for custom storage. Use a single board per destination. Storage callbacks may read committed state or enqueue work. Awaiting another command on the same board from a storage callback would deadlock its trampoline.
+- The board saves durable submissions before launching work. A failed submission write leaves existing operations intact. If a worker outcome cannot be saved, the board retains it in memory and pauses scheduling. Inspect `board.storageError` and retry with `try await board.flush()`.
+- Reserved work, missing runners, failed prerequisites and storage errors may delay `waitForAll()` indefinitely. Call `await board.stop()` to interrupt workers cooperatively. Unfinished handles remain live across `board.start()`. Call `try await board.shutdown()` before transferring storage ownership. Shutdown cancels outstanding handles and saves unfinished durable work for restoration.
 
 ### Migrating from ConcurrencyTaskManager
 

@@ -3,67 +3,39 @@ import TaskGraph
 
 /// Owns a graph of executable tasks, their workers and an optional durable store.
 ///
-/// Submit operations with a mode, or start from an explicit dependency graph.
-/// All edits pass through the board. Read `graph` for the live state and use
-/// `snapshot()` to export the durable records.
-public actor TaskBoard {
+/// Reads return the latest committed graph. Submissions enter a FIFO trampoline
+/// synchronously. Only that trampoline writes the graph, even across a suspended
+/// save. Runners perform the actual work concurrently outside the trampoline.
+public final class TaskBoard: Sendable {
   public typealias Graph = TaskGraph<String, ExecutableTask>
   public typealias Query = Graph.Query
 
-  private let schema: TaskSchema
+  let schema: TaskSchema
   private let storage: TaskBoardStorage?
-  private var state: BoardState
-  private var lastSaved = TaskBoardSnapshot(version: 1, tasks: [])
-  private var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
-  private var workers: [TaskNodeID: Task<Void, Never>] = [:]
-  private var enabled = false
-  private var closed = false
-  private var finalized = false
+  let trampoline = AsyncTrampoline()
+  let state: TaskLock<State>
 
-  /// An active registration, in the order runners were added.
-  private struct Registration {
-    let runner: TaskRunner
-    let query: Query
+  /// The graph and the runtime resources that must agree with its claims.
+  ///
+  /// The lock protects synchronous readers and runner lifetimes. Commands
+  /// compute edits on a copy and release the lock before calling user code.
+  struct State: Sendable {
+    var board: BoardState
+    var registrations: [Registration]
+    var enabled: Bool
+    var lastSaved = TaskBoardSnapshot(version: 1, tasks: [])
+    var storageError: (any Error)?
+    var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
+    var workers: [TaskNodeID: Task<Void, Never>] = [:]
+    var handles: [TaskNodeID: TaskHandle] = [:]
+    var drains: [RunnerID: Task<Void, Never>] = [:]
+    var scheduleRequested = false
+    var closed = false
+    var finalized = false
 
-    /// Bind the environment before claiming, so an incompatible runner
-    /// cannot change the task's status or consume a concurrency slot.
-    func attempt(for node: Graph.Node, running: Int) -> Attempt? {
-      guard node.assignee == nil || node.assignee == runner.id,
-        running < runner.maxConcurrentTasks, query.matches(node)
-      else { return nil }
-      return node.work.bind(to: runner.dependencies)
-    }
-
-    static func initial(_ runners: [TaskRunner]) -> [Self] {
-      precondition(Set(runners.map(\.id)).count == runners.count, "Duplicate runner ID")
-      return runners.map { Registration(runner: $0, query: .all) }
-    }
-  }
-  private var registrations: [Registration]
-  private var drains: [RunnerID: Task<Void, Never>] = [:]
-
-  /// A failed write of a worker's outcome pauses scheduling until a successful flush.
-  public private(set) var storageError: (any Error)?
-
-  // Actor isolation alone permits reentry while storage is suspended. Transfer
-  // admission directly to the next writer so no two changes share a baseline.
-  private var writing = false
-  private var writers: [CheckedContinuation<Void, Never>] = []
-
-  private func acquire() async {
-    if writing {
-      await withCheckedContinuation { writers.append($0) }
-    } else {
-      writing = true
-    }
-  }
-
-  private func unlock() {
-    if !writers.isEmpty {
-      writers.removeFirst().resume()
-    } else {
-      writing = false
-      schedule()
+    /// Recheck these conditions when a queued schedule request reaches the front.
+    var canSchedule: Bool {
+      enabled && !closed && storageError == nil && !registrations.isEmpty && !board.graph.readyIDs.isEmpty
     }
   }
 
@@ -76,9 +48,8 @@ public actor TaskBoard {
   public init(schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]) {
     self.schema = schema
     self.storage = nil
-    self.state = BoardState()
-    self.registrations = Registration.initial(runners)
-    enabled = true
+    self.state = TaskLock(initialState: State(
+      board: BoardState(), registrations: Registration.initial(runners), enabled: true))
   }
 
   /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
@@ -88,8 +59,8 @@ public actor TaskBoard {
     for node in graph.nodes { try schema.validate(node.work) }
     self.schema = schema
     self.storage = nil
-    self.state = BoardState(graph: graph)
-    self.registrations = Registration.initial(runners)
+    self.state = TaskLock(initialState: State(
+      board: BoardState(graph: graph), registrations: Registration.initial(runners), enabled: false))
   }
 
   /// Validates the entire snapshot before a worker can start.
@@ -101,11 +72,12 @@ public actor TaskBoard {
   ) throws {
     self.schema = schema
     self.storage = storage
-    self.lastSaved = snapshot
-    self.state = try BoardState(
+    let restored = try BoardState(
       restoring: snapshot, schema: schema, policy: schemaMismatchPolicy,
       onFailure: onRestorationFailure)
-    self.registrations = Registration.initial(runners)
+    self.state = TaskLock(initialState: State(
+      board: restored, registrations: Registration.initial(runners), enabled: false,
+      lastSaved: snapshot))
   }
 
   /// Opens a durable board. An absent snapshot creates a new board. Load errors propagate.
@@ -119,179 +91,52 @@ public actor TaskBoard {
       restoring: snapshot, schema: schema, storage: storage,
       schemaMismatchPolicy: schemaMismatchPolicy, runners: runners,
       onRestorationFailure: onRestorationFailure)
-    await board.start()
+    board.start()
     return board
   }
 
   deinit {
+    let (workers, handles, observers) = state.withLock { ($0.workers, $0.handles, $0.observers) }
     for worker in workers.values { worker.cancel() }
+    for handle in handles.values { handle.invalidate() }
     for observer in observers.values { observer.finish() }
   }
 
-  public var graph: Graph { state.graph }
+  /// The most recent committed graph. Queued commands are not yet visible.
+  public var graph: Graph { state.withLock { $0.board.graph } }
+
+  /// Counts committed pending and running tasks, excluding cancellation cleanup.
+  public func count(query: Query = .all) -> Int {
+    state.withLock { $0.board }.active(query).count
+  }
 
   /// Yields the current graph immediately and coalesces changes for slow readers.
   public func graphs() -> AsyncStream<Graph> {
     let id = UUID()
     let (stream, observer) = AsyncStream<Graph>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    observer.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
-    observer.yield(graph)
-    if finalized { observer.finish() } else { observers[id] = observer }
+    observer.onTermination = { [weak self] _ in
+      _ = self?.state.withLock { $0.observers.removeValue(forKey: id) }
+    }
+    let finalized = state.withLock { state in
+      // The stream hasn't escaped yet. Buffer the first value before subscribing
+      // so an update cannot overtake it. Subsequent yields happen outside the lock.
+      observer.yield(state.board.graph)
+      if !state.finalized { state.observers[id] = observer }
+      return state.finalized
+    }
+    if finalized { observer.finish() }
     return stream
   }
 
-  private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
-  private func publish() {
-    for observer in observers.values { observer.yield(graph) }
-  }
-
-  /// Exports durable work, omitting transient tasks and forwarding their incoming edges.
-  public func snapshot() throws -> TaskBoardSnapshot { try state.snapshot() }
-
-  /// Persists all current changes and resumes scheduling after a storage failure.
-  public func flush() async throws {
-    await acquire()
-    defer { unlock() }
-    guard !finalized else { throw TaskBoardError.closed }
-    try await persist(state, force: true)
-    storageError = nil
-  }
-
-  private func persist(_ next: BoardState, force: Bool = false) async throws {
-    guard let storage else { return }
-    let snapshot = try next.snapshot()
-    guard force || snapshot != lastSaved else { return }
-    try await storage.save(snapshot)
-    lastSaved = snapshot
-  }
-
-  /// Saves before making changes visible or cancelling previous attempts.
-  private func commit(_ next: BoardState) async throws {
-    if let storageError { throw storageError }
-    try await persist(next)
-    let cancelled = next.cancelling.subtracting(state.cancelling)
-    state = next
-    for id in cancelled { workers[id]?.cancel() }
-    publish()
-  }
-
-  // MARK: Submission
-
-  /// Registers a task with a known decoder and stores it before execution.
-  @discardableResult
-  public func insert<T: PersistentTask>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, task: T
-  ) async throws -> TaskNodeID {
-    try await submit(key, mode, priority, assignee, .persistent(AnyPersistentTask(task)))
-  }
-
-  /// Registers work for this board's lifetime.
-  @discardableResult
-  public func insert<T: TransientTask>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, task: T
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee, task: AnyTransientTask(task))
-  }
-
-  /// Registers an erased operation with the requirements of its original type.
-  @discardableResult
-  public func insert(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, task: AnyTransientTask
-  ) async throws -> TaskNodeID {
-    try await submit(key, mode, priority, assignee, .transient(task))
-  }
-
-  /// Registers a closure as transient work. Inspect its outcome on the graph.
-  @discardableResult
-  public func task(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, _ operation: @escaping @Sendable () async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee,
-      task: AnyTransientTask(operation))
-  }
-
-  /// Runs a transient closure when a runner provides this exact dependency type.
-  @discardableResult
-  public func task<D: Sendable>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, dependencies: D.Type,
-    _ operation: @escaping @Sendable (D) async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee,
-      task: AnyTransientTask(dependencies: dependencies, operation))
-  }
-
-  /// Registers a transient operation without a context parameter.
-  @discardableResult
-  public func insert(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, operation: @escaping @Sendable () async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await task(key: key, mode: mode, priority: priority, assignee: assignee, operation)
-  }
-
-  /// Registers a transient closure that can access its claim.
-  @discardableResult
-  public func insert(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil,
-    operation: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee,
-      task: AnyTransientTask(operation))
-  }
-
-  private func submit(
-    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: RunnerID?, _ task: ExecutableTask
-  ) async throws -> TaskNodeID {
-    try schema.validate(task)
-    await acquire()
-    defer { unlock() }
-    try Task.checkCancellation()
-    guard !closed else { throw TaskBoardError.closed }
-    var submission = Submission(key: key, state: state)
-    mode.submit(&submission)
-    guard submission.accepted else { throw CancellationError() }
-
-    var next = state
-    try next.cancel(submission.cancellations)
-    let id = try next.graph.insert(
-      key: key, work: task, dependsOn: submission.dependencies, assignee: assignee)
-    next.priorities[id] = priority
-    if !submission.dependencies.isEmpty { next.waitsForTermination.insert(id) }
-    try await commit(next)
-    return id
-  }
-
-  /// Counts pending and running tasks, excluding attempts already being cancelled.
-  public func count(query: Query = .all) -> Int { state.active(query).count }
-
-  /// Cancels all current registrations. Running work cooperates with cancellation.
-  public func cancelAll() async throws { try await cancel(query: .all) }
-
-  /// Cancels matching pending or running operations at the time of admission.
-  public func cancel(query: Query) async throws {
-    try await edit { state in try state.cancel(state.active(query)) }
-  }
-
-  public func cancel(key: String) async throws { try await cancel(query: .key(key)) }
-
-  public func cancel(_ id: TaskNodeID) async throws {
-    try await cancel(query: .matching { $0.id == id })
-  }
-
-  /// Waits for a snapshot of active registrations, including cancellation cleanup.
-  /// Call outside those operations. Blocked or reserved work may require intervention.
+  /// Waits for work admitted through this point in the command queue, including cleanup.
+  ///
+  /// Later submissions do not extend the wait. Call outside those operations.
+  /// Blocked work or a missing runner may require intervention.
   public func waitForAll() async {
-    let ids = graph.ids(matching: .anyOf(.pending, .running))
+    let ids = await trampoline.barrier { [self] in
+      graph.ids(matching: .anyOf(.pending, .running))
+    }
+    guard !ids.isEmpty else { return }
     for await update in graphs() {
       if ids.allSatisfy({ id in
         switch update[id]?.status {
@@ -302,204 +147,125 @@ public actor TaskBoard {
     }
   }
 
-  private func edit(_ change: (inout BoardState) throws -> Void) async throws {
-    await acquire()
-    defer { unlock() }
-    guard !closed else { throw TaskBoardError.closed }
-    var next = state
-    try change(&next)
-    try await commit(next)
+  // MARK: Storage
+
+  /// A failed write of a worker's outcome pauses scheduling until a successful flush.
+  public var storageError: (any Error)? { state.withLock { $0.storageError } }
+
+  /// Exports committed durable work, forwarding the incoming edges of omitted tasks.
+  public func snapshot() throws -> TaskBoardSnapshot {
+    try state.withLock { $0.board }.snapshot()
   }
 
-  public func assign(_ id: TaskNodeID, to runner: RunnerID?) async throws {
-    try await edit { try $0.graph.assign(id, to: runner) }
-  }
-
-  /// Records a manual completion in one transaction, including the reservation check.
-  public func complete(_ id: TaskNodeID, by runner: RunnerID) async throws {
-    try await edit {
-      let claim = try $0.graph.claim(id, by: runner)
-      try $0.finish(claim)
+  /// Persists all changes through this call and resumes scheduling after a storage failure.
+  public func flush() async throws {
+    try await trampoline.perform { [self] in
+      guard !state.withLock({ $0.finalized }) else { throw TaskBoardError.closed }
+      try await persist(state.withLock { $0.board }, force: true)
+      clearStorageError()
+      requestSchedule()
     }
   }
 
-  public func retry(_ id: TaskNodeID) async throws {
-    try await edit { try $0.graph.retry(id) }
-  }
-
-  // MARK: Worker lifecycle
-
-  /// Adds an execution environment and reconsiders pending work.
-  ///
-  /// Returns false if the board is closed or this ID is active or draining.
-  /// To replace a runner's dependencies, await unregister before registering again.
-  @discardableResult
-  public func register(_ runner: TaskRunner, matching query: Query = .all) -> Bool {
-    guard !closed, runnerStatus(runner.id) == nil else { return false }
-    registrations.append(Registration(runner: runner, query: query))
-    schedule()
-    return true
-  }
-
-  /// Returns nil once the registration and its last attempt are gone.
-  public func runnerStatus(_ id: RunnerID) -> TaskRunnerStatus? {
-    if drains[id] != nil { return .draining }
-    return registrations.contains { $0.runner.id == id } ? .active : nil
-  }
-
-  /// Stops new assignments and waits for this runner's attempts to finish normally.
-  ///
-  /// Concurrent callers join the same drain. Cancelling the caller does not
-  /// interrupt a worker. Call from outside the runner's own operations, since
-  /// they must return before this method can finish.
-  public func unregister(_ id: RunnerID) async {
-    if let drain = drains[id] {
-      await drain.value
-      return
+  private func clearStorageError() {
+    // An application-defined error can run arbitrary cleanup on release.
+    let error = state.withLock { state in
+      let previous = state.storageError
+      state.storageError = nil
+      return previous
     }
-    guard let index = registrations.firstIndex(where: { $0.runner.id == id }) else { return }
-    registrations.remove(at: index)
-    let current = workers.compactMap { taskID, worker -> Task<Void, Never>? in
-      guard case .running(let claim) = graph[taskID]?.status, claim.runnerID == id else { return nil }
-      return worker
-    }
-    guard !current.isEmpty else { return }
-
-    // Remove eligibility and reserve the ID in the same actor turn. Only this
-    // drain clears it, so a late waiter cannot remove a subsequent registration.
-    let drain = Task {
-      for worker in current { await worker.value }
-      drains[id] = nil
-    }
-    drains[id] = drain
-    await drain.value
+    withExtendedLifetime(error) {}
   }
 
+  private func persist(_ next: BoardState, force: Bool = false) async throws {
+    guard let storage else { return }
+    let snapshot = try next.snapshot()
+    let lastSaved = state.withLock { $0.lastSaved }
+    guard force || snapshot != lastSaved else { return }
+    try await storage.save(snapshot)
+    state.withLock { $0.lastSaved = snapshot }
+  }
+
+  /// Saves edits before publication. A worker effect has already happened, so
+  /// keep its outcome and pause successors if writing that outcome fails.
+  func commit(_ next: BoardState, finishing worker: TaskNodeID? = nil) async throws {
+    let failure: (any Error)?
+    do {
+      if let storageError { throw storageError }
+      try await persist(next)
+      failure = nil
+    } catch {
+      guard worker != nil else { throw error }
+      failure = error
+    }
+    publish(next, finishing: worker, storageFailure: failure)
+  }
+
+  /// Installs a transition made by the trampoline. Release old work outside
+  /// the lock since destroying a capture can itself call back into the board.
+  func publish(
+    _ next: BoardState, finishing worker: TaskNodeID? = nil, storageFailure: (any Error)? = nil
+  ) {
+    let (previous, observers) = state.withLock { state in
+      let previous = state.board
+      state.board = next
+      if let storageFailure { state.storageError = storageFailure }
+      if let worker { state.workers.removeValue(forKey: worker) }
+      return (previous, state.observers)
+    }
+    withExtendedLifetime(previous) {
+      for observer in observers.values { observer.yield(next.graph) }
+    }
+    requestSchedule()
+  }
+
+  // MARK: Lifecycle
+
+  /// Starts or resumes scheduling on eligible runners.
   public func start() {
-    enabled = true
-    schedule()
+    state.withLock { if !$0.closed { $0.enabled = true } }
+    requestSchedule()
   }
 
-  /// Cancels workers and waits for them to release unfinished claims.
+  /// Interrupts attempts cooperatively. Unfinished tasks and their handles
+  /// stay on this board until a later start, cancellation or shutdown.
   public func stop() async {
-    enabled = false
-    let current = Array(workers.values)
-    for worker in current { worker.cancel() }
-    for worker in current { await worker.value }
+    let current = state.withLock { state in
+      state.enabled = false
+      return state.workers
+    }
+    for worker in current.values { worker.cancel() }
+    for worker in current.values { await worker.value }
   }
 
   /// Closes admission, waits for cleanup and persists the last checkpoint.
   public func shutdown() async throws {
-    if finalized { return }
-    closed = true
+    // Workers need the trampoline to record their final outcomes. Join them
+    // outside the queue, then enqueue the last write behind those outcomes.
+    await trampoline.barrier { [self] in state.withLock { $0.closed = true } }
     await stop()
-    registrations.removeAll()
-    for drain in Array(drains.values) { await drain.value }
-    await acquire()
-    defer { unlock() }
-    if finalized { return }
-    try await persist(state, force: true)
-    storageError = nil
-    finalized = true
-    for observer in observers.values { observer.finish() }
-    observers.removeAll()
-  }
-
-  private func schedule() {
-    guard enabled, !closed, !writing, storageError == nil,
-      !registrations.isEmpty, !graph.readyIDs.isEmpty else { return }
-
-    var types: [ObjectIdentifier: Int] = [:]
-    var counts: [RunnerID: Int] = [:]
-    for id in workers.keys {
-      guard let node = graph[id], case .running(let claim) = node.status else { continue }
-      types[node.work.type, default: 0] += 1
-      counts[claim.runnerID, default: 0] += 1
-    }
-    var claimed = false
-    for id in graph.readyIDs {
-      guard let node = graph[id], types[node.work.type, default: 0] < node.work.limit else {
-        continue
+    let drains = state.withLock { $0.drains }
+    for drain in drains.values { await drain.value }
+    try await trampoline.perform { [self] in
+      guard !state.withLock({ $0.finalized }) else { return }
+      let (registrations, handles) = state.withLock { state in
+        let resources = (state.registrations, state.handles)
+        state.registrations = []
+        state.handles = [:]
+        return resources
       }
-      for registration in registrations {
-        let runnerID = registration.runner.id
-        guard let attempt = registration.attempt(for: node, running: counts[runnerID, default: 0])
-        else { continue }
-        do {
-          let claim = try state.graph.claim(id, by: runnerID)
-          types[node.work.type, default: 0] += 1
-          counts[runnerID, default: 0] += 1
-          claimed = true
-          launch(attempt, claim: claim, priority: state.priorities[id])
-        } catch {
-          preconditionFailure("Ready task could not be claimed: \(error)")
-        }
-        break
+      withExtendedLifetime(registrations) {
+        for handle in handles.values { handle.invalidate() }
       }
-    }
-    if claimed { publish() }
-  }
-
-  private func launch(_ attempt: @escaping Attempt, claim: TaskClaim, priority: TaskPriority?) {
-    workers[claim.taskID] = Task.detached(priority: priority) { [weak self] in
-      let outcome: Outcome
-      do {
-        try Task.checkCancellation()
-        try await attempt(claim) { [weak self] updated in
-          guard let self else { throw CancellationError() }
-          try await self.checkpoint(claim, updated)
-        }
-        outcome = .success
-      } catch {
-        outcome = Task.isCancelled ? .interrupted : .failure(String(describing: error))
+      try await persist(state.withLock { $0.board }, force: true)
+      clearStorageError()
+      let observers = state.withLock { state in
+        state.finalized = true
+        let observers = state.observers
+        state.observers = [:]
+        return observers
       }
-      // Commit cleanup independently of the worker's cancellation flag.
-      await Task { [weak self] in await self?.resolve(claim, outcome) }.value
-    }
-  }
-
-  private enum Outcome: Sendable {
-    case success, interrupted, failure(String)
-  }
-
-  private func checkpoint(_ claim: TaskClaim, _ updated: ExecutableTask) async throws {
-    await acquire()
-    defer { unlock() }
-    guard !state.cancelling.contains(claim.taskID) else { throw CancellationError() }
-    var next = state
-    try next.graph.save(claim, work: updated)
-    try await commit(next)
-  }
-
-  private func resolve(_ claim: TaskClaim, _ outcome: Outcome) async {
-    await acquire()
-    defer { unlock() }
-    let id = claim.taskID
-    defer { workers.removeValue(forKey: id) }
-    var next = state
-    do {
-      if next.cancelling.contains(id) {
-        try next.graph.release(claim)
-        try next.remove(id)
-      } else {
-        switch outcome {
-        case .success: try next.finish(claim)
-        case .interrupted: try next.graph.release(claim)
-        case .failure(let message): try next.fail(claim, message: message)
-        }
-      }
-    } catch {
-      preconditionFailure("Lost worker claim: \(error)")
-    }
-
-    do {
-      try await commit(next)
-    } catch {
-      // The effect already ran. Keep the outcome and pause rather than rerunning
-      // it or starting successors from a state that is not yet durable.
-      state = next
-      storageError = error
-      publish()
+      for observer in observers.values { observer.finish() }
     }
   }
 }

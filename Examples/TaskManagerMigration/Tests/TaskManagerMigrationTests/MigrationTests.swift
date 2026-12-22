@@ -102,17 +102,18 @@ struct MigrationTests {
 
     let queue = UploadQueue(manager: manager) { file in await log.record(file) }
     let handoff = await queue.moveToBoard()
-    let receipt = try await queue.submit("third")
+    let third = await queue.submit("third")
     await gate.open()
     let board = await handoff.value
     #expect(await log.files == ["first", "second"])
-    if case .queued(let id) = receipt {
-      #expect(await board.graph.nodes.map(\.id) == [id])
-    } else {
-      Issue.record("Third submission did not reach the board")
-    }
+    try await board.flush()
+    #expect(board.graph.count(matching: .pending) == 1)
     try await first.value
     #expect(try await second.value == 42)
+    await queue.start()
+    try await third.value
+    #expect(await log.files == ["first", "second", "third"])
+    try await board.shutdown()
   }
 
   @Test(arguments: [false, true])
@@ -133,10 +134,7 @@ struct MigrationTests {
       }
       await log.record(file)
     }
-    guard case .legacy(let old) = try await queue.submit("old") else {
-      Issue.record("Expected a manager handle")
-      return
-    }
+    let old = await queue.submit("old")
     await started.wait()
     old.cancel()
     await cleaning.wait()
@@ -144,11 +142,7 @@ struct MigrationTests {
     let handoff = await queue.moveToBoard()
     let registration = Task { await queue.start() }
     #expect(await queue.moveToBoard() == handoff)
-    guard case .queued(let id) = try await queue.submit("new") else {
-      await cleanup.open()
-      Issue.record("Submitted to the manager after the switch")
-      return
-    }
+    let next = await queue.submit("new")
     #expect(await log.files.isEmpty)
     if stopWorker { registration.cancel() }
     await cleanup.open()
@@ -156,13 +150,14 @@ struct MigrationTests {
     let board = await handoff.value
     await registration.value
     if stopWorker {
-      #expect(await board.graph[id]?.status == .pending)
+      try await board.flush()
+      #expect(board.graph.count(matching: .pending) == 1)
       await queue.start()
     }
-    await board.waitForAll()
-    #expect(await board.graph[id]?.status.isCompleted == true)
+    try await next.value
+    #expect(board.graph.count(matching: .completed) == 1)
     #expect(await log.files == ["cleanup", "new"])
-    #expect(await board.graph.nodes.map(\.id) == [id])
+    #expect(board.graph.count == 1)
     try await board.shutdown()
   }
 
@@ -170,30 +165,44 @@ struct MigrationTests {
     let log = Log()
     let queue = UploadQueue(manager: TaskManager()) { file in await log.record(file) }
     let files = (0..<128).map { "file-\($0)" }
-    var queued: Set<TaskNodeID> = []
-    try await withThrowingTaskGroup(of: UploadQueue.Receipt.self) { group in
+    let handles = await withTaskGroup(of: Task<Void, Error>.self) { group in
       for (index, file) in files.enumerated() {
-        if index == files.count / 2 {
-          group.addTask {
-            _ = await queue.moveToBoard()
-            return try await queue.submit(file)
-          }
-        } else {
-          group.addTask { try await queue.submit(file) }
+        group.addTask {
+          if index == files.count / 2 { _ = await queue.moveToBoard() }
+          return await queue.submit(file)
         }
       }
-      for try await receipt in group {
-        switch receipt {
-        case .legacy(let handle): try await handle.value
-        case .queued(let id): queued.insert(id)
-        }
-      }
+      var handles: [Task<Void, Error>] = []
+      for await handle in group { handles.append(handle) }
+      return handles
     }
     let board = await queue.moveToBoard().value
-    #expect(Set(await board.graph.nodes.map(\.id)) == queued)
+    try await board.flush()
+    let legacyCount = await log.files.count
+    #expect(board.graph.count(matching: .pending) == files.count - legacyCount)
     await queue.start()
-    await board.waitForAll()
+    for handle in handles { try await handle.value }
     try await board.shutdown()
     #expect(await log.files.sorted() == files.sorted())
+  }
+
+  @Test func theSameHandleAPIExposesCancellationAndOriginalErrorsAcrossHandoff() async throws {
+    enum Failure: Error { case offline }
+    let queue = UploadQueue(manager: TaskManager()) { file in
+      if file == "skipped" { Issue.record("Cancelled upload ran") }
+      throw Failure.offline
+    }
+    let before = await queue.submit("old")
+    let handoff = await queue.moveToBoard()
+    let skipped = await queue.submit("skipped")
+    skipped.cancel()
+    let after = await queue.submit("new")
+    await queue.start()
+    await #expect(throws: Failure.offline) { try await before.value }
+    await #expect(throws: CancellationError.self) { try await skipped.value }
+    await #expect(throws: Failure.offline) { try await after.value }
+    let board = await handoff.value
+    #expect(board.graph.count(matching: .failed) == 1)
+    try await board.shutdown()
   }
 }

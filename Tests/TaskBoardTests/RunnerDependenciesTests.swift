@@ -62,17 +62,17 @@ struct RunnerDependenciesTests {
 
     let board = TaskBoard(runners: [other])
     let refresh = try await board.insert(key: "refresh", task: Refresh())
-    let report = try await board.task(key: "report", dependencies: Log.self) { log in
+    let report = try await board.insert(key: "report", dependencies: Log.self) { log in
       await log.append("report")
     }
     let plain = try await board.insert(key: "plain") { context in
       #expect(context.runnerID == "other")
     }
-    for await graph in await board.graphs() {
+    for await graph in board.graphs() {
       if graph[plain]?.status.isCompleted == true { break }
     }
-    #expect(await board.graph[refresh]?.status == .pending)
-    #expect(await board.graph[report]?.status == .pending)
+    #expect(board.graph[refresh]?.status == .pending)
+    #expect(board.graph[report]?.status == .pending)
     #expect(await log.entries.isEmpty)
 
     let runner = TaskRunner(id: "app", maxConcurrentTasks: 2) {
@@ -81,10 +81,10 @@ struct RunnerDependenciesTests {
     }
     #expect(runner.dependencies.resolve(Upload.Dependencies.self)?.session == "new")
     #expect(runner.dependencies.resolve(Log.self) === log)
-    #expect(await board.register(runner))
+    #expect(board.register(runner))
     await board.waitForAll()
-    #expect(await board.graph[refresh]?.status == .completed(by: "app"))
-    #expect(await board.graph[report]?.status == .completed(by: "app"))
+    #expect(board.graph[refresh]?.status == .completed(by: "app"))
+    #expect(board.graph[report]?.status == .completed(by: "app"))
     #expect(await log.entries.sorted() == ["refresh:new", "report"])
   }
 
@@ -95,14 +95,14 @@ struct RunnerDependenciesTests {
     let id = try await board.insert(
       key: "refresh", assignee: "selected", task: AnyTransientTask(Refresh()))
     let selected = TaskRunner(id: "selected") { dependencies }
-    await board.register(TaskRunner(id: "other") { dependencies })
-    await board.register(selected, matching: .key("different"))
-    #expect(await board.graph[id]?.status == .pending)
-    #expect(await !board.register(selected))
+    board.register(TaskRunner(id: "other") { dependencies })
+    board.register(selected, matching: .key("different"))
+    #expect(board.graph[id]?.status == .pending)
+    #expect(!board.register(selected))
     await board.unregister(selected.id)
-    #expect(await board.register(selected, matching: .key("refresh")))
+    #expect(board.register(selected, matching: .key("refresh")))
     await board.waitForAll()
-    #expect(await board.graph[id]?.status == .completed(by: selected.id))
+    #expect(board.graph[id]?.status == .completed(by: selected.id))
     #expect(await log.entries == ["refresh:session"])
   }
 
@@ -115,13 +115,13 @@ struct RunnerDependenciesTests {
       }))
     }
     let board = try TaskBoard(graph: plan)
-    await board.start()
+    board.start()
     let ids = plan.nodes.map(\.id)
     try await board.complete(ids[0], by: "editor")
-    #expect(await board.graph.readyIDs == [ids[1]])
-    await board.register(TaskRunner(id: "publisher") { log })
+    #expect(board.graph.readyIDs == [ids[1]])
+    board.register(TaskRunner(id: "publisher") { log })
     await board.waitForAll()
-    #expect(await board.graph[ids[1]]?.status == .completed(by: "publisher"))
+    #expect(board.graph[ids[1]]?.status == .completed(by: "publisher"))
     #expect(await log.entries == ["publish"])
   }
 
@@ -131,13 +131,13 @@ struct RunnerDependenciesTests {
     let original = try await TaskBoard.open(
       schema: schema, storage: storage, schemaMismatchPolicy: .discard)
     let id = try await original.insert(key: "upload", task: Upload())
-    #expect(await original.graph[id]?.status == .pending)
+    #expect(original.graph[id]?.status == .pending)
     let first = Log()
-    await original.register(TaskRunner(id: "first") {
+    original.register(TaskRunner(id: "first") {
       Upload.Dependencies(log: first, session: "old-secret")
     })
     await original.waitForAll()
-    #expect(await original.graph[id]?.status == .failed("offline"))
+    #expect(original.graph[id]?.status == .failed("offline"))
     await original.unregister("first")
     try await original.retry(id)
     try await original.shutdown()
@@ -150,13 +150,13 @@ struct RunnerDependenciesTests {
 
     let restored = try await TaskBoard.open(
       schema: schema, storage: storage, schemaMismatchPolicy: .preconditionFailure)
-    #expect(await restored.graph[id]?.status == .pending)
+    #expect(restored.graph[id]?.status == .pending)
     let second = Log()
-    await restored.register(TaskRunner(id: "second") {
+    restored.register(TaskRunner(id: "second") {
       Upload.Dependencies(log: second, session: "new-secret")
     })
     await restored.waitForAll()
-    #expect(await restored.graph[id]?.status == .completed(by: "second"))
+    #expect(restored.graph[id]?.status == .completed(by: "second"))
     #expect(await first.entries == ["first:old-secret:0"])
     #expect(await second.entries == ["second:new-secret:1"])
     try await restored.shutdown()
@@ -166,23 +166,23 @@ struct RunnerDependenciesTests {
     let log = Log()
     let board = TaskBoard()
     let id = try await board.insert(key: "upload", task: AnyTransientTask(Upload()))
-    #expect(await board.graph[id]?.status == .pending)
-    await board.register(TaskRunner(id: "worker") {
+    #expect(board.graph[id]?.status == .pending)
+    board.register(TaskRunner(id: "worker") {
       Upload.Dependencies(log: log, session: "v1")
     })
     await board.waitForAll()
-    #expect(await board.graph[id]?.status == .failed("offline"))
-    #expect(try await board.snapshot().tasks.isEmpty)
+    #expect(board.graph[id]?.status == .failed("offline"))
+    #expect(try board.snapshot().tasks.isEmpty)
     await board.unregister("worker")
     try await board.retry(id)
-    #expect(await board.graph[id]?.status == .pending)
-    await board.register(TaskRunner(id: "worker") {
+    #expect(board.graph[id]?.status == .pending)
+    board.register(TaskRunner(id: "worker") {
       Upload.Dependencies(log: log, session: "v2")
     })
     await board.waitForAll()
-    #expect(await board.graph[id]?.status == .completed(by: "worker"))
+    #expect(board.graph[id]?.status == .completed(by: "worker"))
     #expect(await log.entries == ["worker:v1:0", "worker:v2:1"])
-    #expect(try await board.snapshot().tasks.isEmpty)
+    #expect(try board.snapshot().tasks.isEmpty)
   }
 
   @Test func retainingAGraphAfterUnregisterDoesNotKeepTheRuntimeServiceAlive() async throws {
@@ -191,13 +191,13 @@ struct RunnerDependenciesTests {
     do {
       let log = Log()
       service = log
-      await board.register(TaskRunner(id: "local") {
+      board.register(TaskRunner(id: "local") {
         Upload.Dependencies(log: log, session: "temporary")
       })
     }
     let id = try await board.insert(key: "upload", task: Upload())
     await board.waitForAll()
-    let retained = await board.graph
+    let retained = board.graph
     #expect(service != nil)
     await board.unregister("local")
 
@@ -208,6 +208,6 @@ struct RunnerDependenciesTests {
       await Task.yield()
     }
     #expect(retained[id]?.status == .failed("offline"))
-    #expect(try await board.snapshot().tasks.first?.id == id)
+    #expect(try board.snapshot().tasks.first?.id == id)
   }
 }

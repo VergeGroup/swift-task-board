@@ -60,7 +60,10 @@ public struct PersistentTaskContext<Work: PersistentTask>: Sendable {
 }
 
 typealias Checkpoint = @Sendable (ExecutableTask) async throws -> Void
-typealias Attempt = @Sendable (TaskClaim, @escaping Checkpoint) async throws -> Void
+
+/// A runner produces a value only for the current submission. The graph never
+/// retains the result or a reference to the task waiting for it.
+typealias Attempt = @Sendable (TaskClaim, @escaping Checkpoint) async throws -> any Sendable
 
 /// Retains the concrete task's requirements through erasure. Bind on each
 /// attempt so neither the graph nor a checkpoint retains runner dependencies.
@@ -69,9 +72,9 @@ private struct Operation: Sendable {
   let limit: Int
   let bind: @Sendable (TaskRunnerDependencies) -> Attempt?
 
-  private init<T: BoardTask>(
+  init<T: BoardTask>(
     _ type: T.Type,
-    perform: @escaping @Sendable (TaskExecutionContext<T.Dependencies>, @escaping Checkpoint) async throws -> Void
+    perform: @escaping @Sendable (TaskExecutionContext<T.Dependencies>, @escaping Checkpoint) async throws -> any Sendable
   ) {
     self.type = ObjectIdentifier(type)
     limit = T.maxConcurrentTasks
@@ -95,6 +98,7 @@ private struct Operation: Sendable {
           try await save(.transient(AnyTransientTask(updated)))
         }
       })
+      return ()
     }
   }
 
@@ -131,7 +135,7 @@ public struct AnyTransientTask: Sendable {
 
   /// Wraps a closure as an in-memory operation.
   public init(_ perform: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void) {
-    operation = Operation(ClosureTask<Void>(body: perform))
+    operation = Operation(ClosureTask<Void>.self) { context, _ in try await perform(context) }
   }
 
   public init(_ perform: @escaping @Sendable () async throws -> Void) {
@@ -142,7 +146,15 @@ public struct AnyTransientTask: Sendable {
   public init<D: Sendable>(
     dependencies: D.Type, _ perform: @escaping @Sendable (D) async throws -> Void
   ) {
-    operation = Operation(ClosureTask<D> { try await perform($0.dependencies) })
+    self.init(returning: Void.self, dependencies: dependencies, perform)
+  }
+
+  init<D: Sendable, Value: Sendable>(
+    returning: Value.Type, dependencies: D.Type, _ perform: @escaping @Sendable (D) async throws -> Value
+  ) {
+    operation = Operation(ClosureTask<D>.self) { context, _ in
+      try await perform(context.dependencies)
+    }
   }
 
   public init<T: TransientTask>(_ task: T) {
@@ -154,10 +166,8 @@ public struct AnyTransientTask: Sendable {
     operation = Operation(task, persistent: false)
   }
 
-  private struct ClosureTask<Dependencies: Sendable>: TransientTask {
-    let body: @Sendable (TaskExecutionContext<Dependencies>) async throws -> Void
-    func perform(context: TransientTaskContext<Self>) async throws { try await body(context) }
-  }
+  /// Supplies the dependency identity for a closure that has no concrete work type.
+  private struct ClosureTask<Dependencies: Sendable>: BoardTask {}
 }
 
 /// An executable value in a board graph. Only persistent values enter storage.

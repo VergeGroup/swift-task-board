@@ -49,11 +49,7 @@ private struct TaskBoardPreview: View {
             Text("Draining…").foregroundStyle(.secondary)
           case nil:
             Button("Connect") {
-              Task {
-                if await board.register(Self.runner), self.board === board {
-                  runnerStatus = .active
-                }
-              }
+              if board.register(Self.runner) { runnerStatus = .active }
             }
           }
         }
@@ -93,8 +89,8 @@ private struct TaskBoardPreview: View {
         let current = try TaskBoard(graph: Self.plan, runners: [Self.runner])
         runnerStatus = .active
         board = current
-        await current.start()
-        for await update in await current.graphs() {
+        current.start()
+        for await update in current.graphs() {
           if Task.isCancelled { break }
           graph = update
         }

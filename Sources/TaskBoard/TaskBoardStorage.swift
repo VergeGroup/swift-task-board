@@ -124,7 +124,7 @@ struct BoardState: Sendable {
     // Validate structure before applying a policy that may discard unknown types.
     var checked = TaskGraph<String, EncodedTask>()
     for item in snapshot.tasks {
-      try checked.restore(
+      try checked.insert(
         id: item.id, key: item.key, work: item.task, dependencies: item.dependencies,
         assignee: item.assignee, status: item.status)
     }
@@ -146,7 +146,7 @@ struct BoardState: Sendable {
           preconditionFailure("Cannot restore task \(item.id) of type \(item.task.typeID): \(error)")
         }
       }
-      try graph.restore(
+      try graph.insert(
         id: item.id, key: item.key, work: task, dependencies: dependencies,
         assignee: item.assignee, status: item.status)
       priorities[item.id] = TaskPriority(rawValue: item.priority)

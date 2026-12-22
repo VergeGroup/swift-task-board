@@ -1,18 +1,11 @@
 import ConcurrencyTaskManager
 import TaskBoard
-import TaskGraph
 
 /// Routes independent uploads through one owner while a feature moves to a board.
 ///
 /// The old manager belongs exclusively to this queue. The board stays private
 /// until every previously accepted upload has returned, including cleanup.
 actor UploadQueue {
-  /// Where the caller can observe the outcome of one submission.
-  enum Receipt: Sendable {
-    case legacy(Task<Void, Error>)
-    case queued(TaskNodeID)
-  }
-
   /// The live uploader becomes available to queued work after handoff.
   private struct Uploader: Sendable {
     let upload: @Sendable (String) async throws -> Void
@@ -32,17 +25,17 @@ actor UploadQueue {
     self.upload = upload
   }
 
-  /// Registers each file with exactly one scheduler.
-  func submit(_ file: String) async throws -> Receipt {
+  /// Both schedulers accept the upload in this actor turn and return the same
+  /// kind of handle. A caller can await or cancel it across the handoff.
+  func submit(_ file: String) -> Task<Void, Error> {
     if handoff != nil {
-      return .queued(try await board.task(key: "uploads", dependencies: Uploader.self) { uploader in
+      return board.task(key: "uploads", dependencies: Uploader.self) { uploader in
         try await uploader.upload(file)
-      })
+      }
     }
-    // No suspension between choosing the manager and registering the upload.
-    return .legacy(manager.task(key: "uploads", mode: .concurrent) { [upload] in
+    return manager.task(key: "uploads", mode: .concurrent) { [upload] in
       try await upload(file)
-    })
+    }
   }
 
   /// Redirects new requests and returns the same handoff to every caller.
@@ -65,6 +58,6 @@ actor UploadQueue {
   func start() async {
     let ready = await moveToBoard().value
     guard !Task.isCancelled else { return }
-    await ready.register(TaskRunner(id: "uploader") { Uploader(upload: upload) })
+    ready.register(TaskRunner(id: "uploader") { Uploader(upload: upload) })
   }
 }

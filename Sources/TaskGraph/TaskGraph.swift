@@ -6,7 +6,7 @@ import Foundation
 public struct TaskNodeID: Hashable, Codable, Sendable {
   public let rawValue: UUID
 
-  fileprivate init() {
+  package init() {
     rawValue = UUID()
   }
 }
@@ -480,11 +480,11 @@ extension TaskGraph: Codable where Key: Codable, Work: Codable {
 }
 
 extension TaskGraph {
-  /// Restores one retained node in topological order, rebuilding derived readiness.
-  /// Only the package's snapshot reader can supply an existing identity.
-  package mutating func restore(
+  /// Installs a reserved or restored node identity after its prerequisites.
+  /// Board task handles reserve an ID before the asynchronous submission runs.
+  package mutating func insert(
     id: TaskNodeID, key: Key, work: Work, dependencies: Set<TaskNodeID>,
-    assignee: RunnerID?, status: TaskStatus
+    assignee: RunnerID?, status: TaskStatus = .pending
   ) throws {
     guard entries[id] == nil else { throw TaskGraphError.invalidStatus(id) }
     for dependency in dependencies where entries[dependency] == nil {

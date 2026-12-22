@@ -17,7 +17,6 @@ let package = Package(
       name: "TaskManagerMigration",
       dependencies: [
         .product(name: "ConcurrencyTaskManager", package: "swift-concurrency-task-manager"),
-        .product(name: "TaskGraph", package: "swift-task-board"),
         .product(name: "TaskBoard", package: "swift-task-board"),
       ]
     ),
