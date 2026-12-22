@@ -10,7 +10,7 @@ final class AsyncTrampoline: Sendable {
     var draining = false
   }
 
-  private let state = TaskLock(initialState: State())
+  private let state = TaskLock(State())
 
   func enqueue(_ command: @escaping Command) {
     let start = state.withLock { state in

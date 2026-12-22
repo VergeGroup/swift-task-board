@@ -48,7 +48,7 @@ public final class TaskBoard: Sendable {
   public init(schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]) {
     self.schema = schema
     self.storage = nil
-    self.state = TaskLock(initialState: State(
+    self.state = TaskLock(State(
       board: BoardState(), registrations: Registration.initial(runners), enabled: true))
   }
 
@@ -59,7 +59,7 @@ public final class TaskBoard: Sendable {
     for node in graph.nodes { try schema.validate(node.work) }
     self.schema = schema
     self.storage = nil
-    self.state = TaskLock(initialState: State(
+    self.state = TaskLock(State(
       board: BoardState(graph: graph), registrations: Registration.initial(runners), enabled: false))
   }
 
@@ -75,7 +75,7 @@ public final class TaskBoard: Sendable {
     let restored = try BoardState(
       restoring: snapshot, schema: schema, policy: schemaMismatchPolicy,
       onFailure: onRestorationFailure)
-    self.state = TaskLock(initialState: State(
+    self.state = TaskLock(State(
       board: restored, registrations: Registration.initial(runners), enabled: false,
       lastSaved: snapshot))
   }

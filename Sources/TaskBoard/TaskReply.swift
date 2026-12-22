@@ -2,7 +2,10 @@
 ///
 /// The trampoline can finish before the task starts waiting. Keep the result
 /// only until the continuation arrives and always resume outside the lock.
-final class TaskReply<Value: Sendable>: Sendable {
+final class TaskReply: Sendable {
+  /// Workers and command acknowledgements share the board's erased result type.
+  typealias Value = any Sendable
+
   private enum State: Sendable {
     case empty
     case waiting(CheckedContinuation<Value, Error>)
@@ -10,7 +13,7 @@ final class TaskReply<Value: Sendable>: Sendable {
     case delivered
   }
 
-  private let state = TaskLock(initialState: State.empty)
+  private let state = TaskLock(State.empty)
 
   func wait() async throws -> Value {
     try await withCheckedThrowingContinuation { continuation in

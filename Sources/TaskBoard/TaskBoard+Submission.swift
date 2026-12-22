@@ -87,7 +87,7 @@ extension TaskBoard {
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (D) async throws -> Value
   ) -> Task<Value, Error> {
     let id = TaskNodeID()
-    let reply = TaskReply<any Sendable>()
+    let reply = TaskReply()
     let task = Task<Value, Error>(priority: priority) { [weak self] in
       try await withTaskCancellationHandler {
         let result = try await reply.wait()
@@ -126,7 +126,7 @@ extension TaskBoard {
     let isCancelled: @Sendable () -> Bool
     let cancel: @Sendable () -> Void
     let allowsManualCompletion: Bool
-    let reply: TaskReply<any Sendable>
+    let reply: TaskReply
 
     func invalidate() {
       cancel()
@@ -138,7 +138,7 @@ extension TaskBoard {
     _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: RunnerID?, _ work: ExecutableTask
   ) async throws -> TaskNodeID {
     try schema.validate(work)
-    let cancelled = TaskLock(initialState: false)
+    let cancelled = TaskLock(false)
     return try await withTaskCancellationHandler {
       try await trampoline.perform { [self] in
         guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
@@ -181,7 +181,7 @@ extension TaskBoard {
   /// A running worker may continue cleanup after the request has committed.
   @discardableResult
   public func cancel(query: Query) -> Task<Void, Error> {
-    let reply = TaskReply<Void>()
+    let reply = TaskReply()
     trampoline.enqueue { [self] in
       do {
         var next = try editableState()
@@ -194,7 +194,7 @@ extension TaskBoard {
         reply.finish(.failure(error))
       }
     }
-    return Task { try await reply.wait() }
+    return Task { _ = try await reply.wait() }
   }
 
   /// Queues cancellation of pending and running operations with this key.

@@ -1,24 +1,18 @@
 #if canImport(os.lock)
 import os.lock
 
-/// Protects a short synchronous state transition on all supported Apple platforms.
+/// Protects short synchronous transitions on all supported Apple platforms.
 typealias TaskLock<State: Sendable> = OSAllocatedUnfairLock<State>
+
+extension OSAllocatedUnfairLock where State: Sendable {
+  /// Matches the standard library mutex's value initializer.
+  init(_ state: State) {
+    self.init(initialState: state)
+  }
+}
 #else
 import Synchronization
 
-/// Shares one mutex across the board's commands and cancellation handlers.
-/// The lock owns its noncopyable storage for the lifetime of the shared state.
-final class TaskLock<State: Sendable>: Sendable {
-  private let mutex: Mutex<State>
-
-  init(initialState: State) {
-    mutex = Mutex(initialState)
-  }
-
-  func withLock<Result: Sendable>(
-    _ body: @Sendable (inout State) throws -> Result
-  ) rethrows -> Result {
-    try mutex.withLock { try body(&$0) }
-  }
-}
+/// Each owner stores the standard library mutex directly with its concrete state.
+typealias TaskLock<State: Sendable> = Mutex<State>
 #endif
