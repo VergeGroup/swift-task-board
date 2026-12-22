@@ -1,8 +1,5 @@
 import TaskGraph
 
-/// A runner shares the graph's participant identity with reservations and claims.
-public typealias RunnerID = AgentID
-
 /// An immutable execution environment for a board's workers.
 ///
 /// Provide one value per dependency type. The board selects the first eligible
@@ -71,7 +68,3 @@ public struct TaskRunnerDependencies: Sendable {
     }
   }
 }
-
-/// The previous name of TaskRunner for clients running a GraphBoard worker loop.
-@available(*, deprecated, renamed: "TaskRunner")
-public typealias TaskAgent = TaskRunner

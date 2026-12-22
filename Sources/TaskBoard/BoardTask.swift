@@ -41,7 +41,7 @@ public struct TaskExecutionContext<Dependencies: Sendable>: Sendable {
   public let claim: TaskClaim
   public let dependencies: Dependencies
   public var taskID: TaskNodeID { claim.taskID }
-  public var runnerID: RunnerID { claim.agentID }
+  public var runnerID: RunnerID { claim.runnerID }
 }
 
 /// A checkpoint writer scoped to one attempt and the original task type.
@@ -49,7 +49,7 @@ public struct PersistentTaskContext<Work: PersistentTask>: Sendable {
   public let claim: TaskClaim
   public let dependencies: Work.Dependencies
   public var taskID: TaskNodeID { claim.taskID }
-  public var runnerID: RunnerID { claim.agentID }
+  public var runnerID: RunnerID { claim.runnerID }
   fileprivate let write: @Sendable (Work) async throws -> Void
 
   /// Waits for the configured storage to accept the checkpoint. Transient

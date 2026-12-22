@@ -19,7 +19,7 @@ import Testing
     let art = nodes[0].id
     let review = nodes[1].id
     let publish = nodes[2].id
-    #expect(throws: TaskGraphError.assignedToAnotherAgent(review)) {
+    #expect(throws: TaskGraphError.assignedToAnotherRunner(review)) {
       try graph.claim(review, by: "agent")
     }
     #expect(throws: TaskGraphError.unresolvedDependencies(publish)) {

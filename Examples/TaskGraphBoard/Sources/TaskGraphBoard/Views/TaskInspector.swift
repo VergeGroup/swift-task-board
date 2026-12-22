@@ -50,7 +50,7 @@ struct TaskInspector: View {
             .foregroundStyle(.secondary)
         }
       case .running(let claim):
-        Label("\(claim.agentID.rawValue) is working", systemImage: "play.circle.fill")
+        Label("\(claim.runnerID.rawValue) is working", systemImage: "play.circle.fill")
           .foregroundStyle(.orange)
       case .completed(let agent):
         Label("Completed by \(agent.rawValue)", systemImage: "checkmark.circle.fill")

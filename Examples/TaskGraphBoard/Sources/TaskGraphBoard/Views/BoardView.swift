@@ -8,7 +8,7 @@ struct BoardView: View {
   @State private var session: AgentSession?
   @State private var editing = false
   @State private var newTitle = ""
-  @State private var newAssignee: AgentID?
+  @State private var newAssignee: RunnerID?
   @FocusState private var addingTask: Bool
   @State private var errorMessage: String?
   @State private var justSaved = false

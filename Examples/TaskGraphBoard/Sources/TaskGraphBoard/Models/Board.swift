@@ -14,16 +14,16 @@ struct Board: Codable, Equatable {
   }
 
   typealias Plan = TaskGraph<Part, String>
-  static let human: AgentID = "You"
-  static let agents: [AgentID] = ["Agent A", "Agent B"]
+  static let human: RunnerID = "You"
+  static let agents: [RunnerID] = ["Agent A", "Agent B"]
 
   /// An action from the canvas or inspector, shared by the editor and the live board.
   enum Edit {
-    case add(String, assignee: AgentID? = nil)
+    case add(String, assignee: RunnerID? = nil)
     case rename(TaskNodeID, String)
     case delete(TaskNodeID)
     case setDependencies(Set<TaskNodeID>, for: TaskNodeID)
-    case assign(TaskNodeID, to: AgentID?)
+    case assign(TaskNodeID, to: RunnerID?)
     case finish(TaskNodeID)
     case retry(TaskNodeID)
   }

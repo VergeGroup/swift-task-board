@@ -8,16 +8,16 @@ import Testing
 
   /// Collects replies so a missing resume fails a bounded wait instead of hanging the suite.
   private actor Replies {
-    var claims: [AgentID: TaskClaim] = [:]
-    var cancelled: Set<AgentID> = []
+    var claims: [RunnerID: TaskClaim] = [:]
+    var cancelled: Set<RunnerID> = []
     var count: Int { claims.count + cancelled.count }
 
-    func answered(_ agent: AgentID) -> Bool { claims[agent] != nil || cancelled.contains(agent) }
+    func answered(_ agent: RunnerID) -> Bool { claims[agent] != nil || cancelled.contains(agent) }
 
-    func request(_ agent: AgentID, on board: Board, key: String? = nil) async {
+    func request(_ agent: RunnerID, on board: Board, key: String? = nil) async {
       do {
         let claim = try await board.claimNext(for: agent, matching: { key == nil || $0.key == key })
-        #expect(claim.agentID == agent)
+        #expect(claim.runnerID == agent)
         claims[agent] = claim
       } catch is CancellationError {
         cancelled.insert(agent)
@@ -40,7 +40,7 @@ import Testing
     let board = Board(graph: .init())
     let replies = Replies()
     let waiters = (0..<100).map { i in
-      Task { await replies.request(AgentID(rawValue: "agent-\(i)"), on: board) }
+      Task { await replies.request(RunnerID(rawValue: "agent-\(i)"), on: board) }
     }
     defer { for waiter in waiters { waiter.cancel() } }
 

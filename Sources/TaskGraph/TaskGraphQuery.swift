@@ -21,8 +21,8 @@ extension TaskGraph {
     }
 
     /// Matches the reservation, independent of the current claim. Pass nil for unreserved work.
-    public static func assigned(to agent: AgentID?) -> Self {
-      .matching { $0.assignee == agent }
+    public static func assigned(to runner: RunnerID?) -> Self {
+      .matching { $0.assignee == runner }
     }
 
     /// Includes pending work that is still waiting for prerequisites.
@@ -58,7 +58,7 @@ extension TaskGraph {
   /// Adds work depending on all current matches. No matches means no prerequisites.
   @discardableResult
   public mutating func insert(
-    key: Key, work: Work, dependsOn query: Query, assignee: AgentID? = nil
+    key: Key, work: Work, dependsOn query: Query, assignee: RunnerID? = nil
   ) throws -> TaskNodeID {
     try insert(key: key, work: work, dependsOn: ids(matching: query), assignee: assignee)
   }

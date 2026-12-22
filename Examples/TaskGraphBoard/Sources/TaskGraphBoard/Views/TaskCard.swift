@@ -24,7 +24,7 @@ struct TaskCard: View {
   private var status: String {
     switch node.status {
     case .completed(let agent): "Done · \(agent.rawValue)"
-    case .running(let claim): claim.agentID.rawValue
+    case .running(let claim): claim.runnerID.rawValue
     case .failed: "Failed"
     case .pending:
       if let assignee = node.assignee { assignee.rawValue }

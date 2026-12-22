@@ -65,7 +65,7 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
   /// Adds work, optionally reserving it before any worker can claim it.
   @discardableResult
   public func insert(
-    key: Key, work: Work, dependsOn dependencies: Set<TaskNodeID> = [], assignee: AgentID? = nil
+    key: Key, work: Work, dependsOn dependencies: Set<TaskNodeID> = [], assignee: RunnerID? = nil
   ) throws -> TaskNodeID {
     let id = try graph.insert(key: key, work: work, dependsOn: dependencies, assignee: assignee)
     offerAndPublish(id)
@@ -78,15 +78,15 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
   /// can be claimed immediately.
   @discardableResult
   public func insert(
-    key: Key, work: Work, dependsOn query: Query, assignee: AgentID? = nil
+    key: Key, work: Work, dependsOn query: Query, assignee: RunnerID? = nil
   ) throws -> TaskNodeID {
     let id = try graph.insert(key: key, work: work, dependsOn: query, assignee: assignee)
     offerAndPublish(id)
     return id
   }
 
-  /// Reserves work for a person or agent. Pass `nil` to open it to everyone.
-  public func assign(_ id: TaskNodeID, to assignee: AgentID?) throws {
+  /// Reserves work for a person or runner. Pass `nil` to open it to everyone.
+  public func assign(_ id: TaskNodeID, to assignee: RunnerID?) throws {
     try graph.assign(id, to: assignee)
     offerAndPublish(id)
   }
@@ -118,9 +118,9 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
 
   // MARK: Execution
 
-  /// Claims a specific ready task for a person or an agent without waiting.
-  public func claim(_ id: TaskNodeID, by agentID: AgentID) throws -> TaskClaim {
-    let claim = try graph.claim(id, by: agentID)
+  /// Claims a specific ready task for a person or a runner without waiting.
+  public func claim(_ id: TaskNodeID, by runnerID: RunnerID) throws -> TaskClaim {
+    let claim = try graph.claim(id, by: runnerID)
     publish()
     return claim
   }
@@ -134,14 +134,14 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
   /// Cancellation while waiting throws `CancellationError`. Once this call
   /// returns, the caller owns the claim and must finish, fail or release it.
   public func claimNext(
-    for agentID: AgentID, matching matches: @escaping @Sendable (Node) -> Bool = { _ in true }
+    for runnerID: RunnerID, matching matches: @escaping @Sendable (Node) -> Bool = { _ in true }
   ) async throws -> TaskClaim {
-    try await nextAssignment(for: agentID, matching: matches).claim
+    try await nextAssignment(for: runnerID, matching: matches).claim
   }
 
   /// Waits for a ready, eligible node matching the query, including future arrivals.
-  public func claimNext(for agentID: AgentID, matching query: Query) async throws -> TaskClaim {
-    try await claimNext(for: agentID, matching: query.matches)
+  public func claimNext(for runnerID: RunnerID, matching query: Query) async throws -> TaskClaim {
+    try await claimNext(for: runnerID, matching: query.matches)
   }
 
   /// Saves a checkpoint in the graph without releasing this claim.
@@ -183,15 +183,15 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
     let node: Node
   }
 
-  /// One outstanding request per idle worker, including multiple workers of one agent.
+  /// One outstanding request per idle worker, including multiple workers of one runner.
   private struct Waiter {
     let id: UUID
-    let agentID: AgentID
+    let runnerID: RunnerID
     let matches: @Sendable (Node) -> Bool
     let continuation: CheckedContinuation<Assignment, Error>
 
     func accepts(_ node: Node) -> Bool {
-      (node.assignee == nil || node.assignee == agentID) && matches(node)
+      (node.assignee == nil || node.assignee == runnerID) && matches(node)
     }
   }
 
@@ -199,7 +199,7 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
   public var waitingCount: Int { waiters.count }
 
   func nextAssignment(
-    for agentID: AgentID, matching matches: @escaping @Sendable (Node) -> Bool
+    for runnerID: RunnerID, matching matches: @escaping @Sendable (Node) -> Bool
   ) async throws -> Assignment {
     let requestID = UUID()
     let assignment: Assignment = try await withTaskCancellationHandler {
@@ -211,7 +211,7 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
           return
         }
         let waiter = Waiter(
-          id: requestID, agentID: agentID, matches: matches, continuation: continuation)
+          id: requestID, runnerID: runnerID, matches: matches, continuation: continuation)
         if let id = graph.readyIDs.first(where: { graph[$0].map(waiter.accepts) == true }) {
           deliver(id, to: waiter)
           publish()
@@ -253,7 +253,7 @@ public actor GraphBoard<Key: Sendable, Work: Sendable> {
 
   private func deliver(_ id: TaskNodeID, to waiter: Waiter) {
     do {
-      let claim = try graph.claim(id, by: waiter.agentID)
+      let claim = try graph.claim(id, by: waiter.runnerID)
       guard let node = graph[id] else { preconditionFailure("A claim must retain its node") }
       waiter.continuation.resume(returning: Assignment(claim: claim, node: node))
     } catch {

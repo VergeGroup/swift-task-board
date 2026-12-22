@@ -181,7 +181,7 @@ public actor TaskBoard {
   @discardableResult
   public func insert<T: PersistentTask>(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, task: T
+    assignee: RunnerID? = nil, task: T
   ) async throws -> TaskNodeID {
     try await submit(key, mode, priority, assignee, .persistent(AnyPersistentTask(task)))
   }
@@ -190,7 +190,7 @@ public actor TaskBoard {
   @discardableResult
   public func insert<T: TransientTask>(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, task: T
+    assignee: RunnerID? = nil, task: T
   ) async throws -> TaskNodeID {
     try await insert(
       key: key, mode: mode, priority: priority, assignee: assignee, task: AnyTransientTask(task))
@@ -200,7 +200,7 @@ public actor TaskBoard {
   @discardableResult
   public func insert(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, task: AnyTransientTask
+    assignee: RunnerID? = nil, task: AnyTransientTask
   ) async throws -> TaskNodeID {
     try await submit(key, mode, priority, assignee, .transient(task))
   }
@@ -209,7 +209,7 @@ public actor TaskBoard {
   @discardableResult
   public func task(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, _ operation: @escaping @Sendable () async throws -> Void
+    assignee: RunnerID? = nil, _ operation: @escaping @Sendable () async throws -> Void
   ) async throws -> TaskNodeID {
     try await insert(
       key: key, mode: mode, priority: priority, assignee: assignee,
@@ -220,7 +220,7 @@ public actor TaskBoard {
   @discardableResult
   public func task<D: Sendable>(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, dependencies: D.Type,
+    assignee: RunnerID? = nil, dependencies: D.Type,
     _ operation: @escaping @Sendable (D) async throws -> Void
   ) async throws -> TaskNodeID {
     try await insert(
@@ -232,7 +232,7 @@ public actor TaskBoard {
   @discardableResult
   public func insert(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil, operation: @escaping @Sendable () async throws -> Void
+    assignee: RunnerID? = nil, operation: @escaping @Sendable () async throws -> Void
   ) async throws -> TaskNodeID {
     try await task(key: key, mode: mode, priority: priority, assignee: assignee, operation)
   }
@@ -241,7 +241,7 @@ public actor TaskBoard {
   @discardableResult
   public func insert(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: AgentID? = nil,
+    assignee: RunnerID? = nil,
     operation: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void
   ) async throws -> TaskNodeID {
     try await insert(
@@ -250,7 +250,7 @@ public actor TaskBoard {
   }
 
   private func submit(
-    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: AgentID?, _ task: ExecutableTask
+    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: RunnerID?, _ task: ExecutableTask
   ) async throws -> TaskNodeID {
     try schema.validate(task)
     await acquire()
@@ -311,14 +311,14 @@ public actor TaskBoard {
     try await commit(next)
   }
 
-  public func assign(_ id: TaskNodeID, to agent: AgentID?) async throws {
-    try await edit { try $0.graph.assign(id, to: agent) }
+  public func assign(_ id: TaskNodeID, to runner: RunnerID?) async throws {
+    try await edit { try $0.graph.assign(id, to: runner) }
   }
 
   /// Records a manual completion in one transaction, including the reservation check.
-  public func complete(_ id: TaskNodeID, by agent: AgentID) async throws {
+  public func complete(_ id: TaskNodeID, by runner: RunnerID) async throws {
     try await edit {
-      let claim = try $0.graph.claim(id, by: agent)
+      let claim = try $0.graph.claim(id, by: runner)
       try $0.finish(claim)
     }
   }
@@ -360,7 +360,7 @@ public actor TaskBoard {
     guard let index = registrations.firstIndex(where: { $0.runner.id == id }) else { return }
     registrations.remove(at: index)
     let current = workers.compactMap { taskID, worker -> Task<Void, Never>? in
-      guard case .running(let claim) = graph[taskID]?.status, claim.agentID == id else { return nil }
+      guard case .running(let claim) = graph[taskID]?.status, claim.runnerID == id else { return nil }
       return worker
     }
     guard !current.isEmpty else { return }
@@ -414,7 +414,7 @@ public actor TaskBoard {
     for id in workers.keys {
       guard let node = graph[id], case .running(let claim) = node.status else { continue }
       types[node.work.type, default: 0] += 1
-      counts[claim.agentID, default: 0] += 1
+      counts[claim.runnerID, default: 0] += 1
     }
     var claimed = false
     for id in graph.readyIDs {

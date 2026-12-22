@@ -3,11 +3,11 @@ import TaskGraph
 
 /// Human and agent reservations use the same identities in both editor modes.
 struct AssigneePicker: View {
-  @Binding var assignee: AgentID?
+  @Binding var assignee: RunnerID?
 
   var body: some View {
     Picker("Assign to", selection: $assignee) {
-      Text("Anyone").tag(nil as AgentID?)
+      Text("Anyone").tag(nil as RunnerID?)
       Text("You").tag(Optional(Board.human))
       ForEach(Board.agents, id: \.self) { agent in
         Text(agent.rawValue).tag(Optional(agent))
@@ -19,14 +19,14 @@ struct AssigneePicker: View {
 /// Displays a worker's current claim separately from its request for more work.
 struct AgentControls: View {
   let session: AgentSession
-  let agent: AgentID
+  let agent: RunnerID
   let plan: Board.Plan
   @State private var stopping = false
 
   var body: some View {
     let active = session.isActive(agent)
     let current = plan.nodes.first { node in
-      if case .running(let claim) = node.status { return claim.agentID == agent }
+      if case .running(let claim) = node.status { return claim.runnerID == agent }
       return false
     }
     HStack(spacing: 12) {

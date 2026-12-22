@@ -7,18 +7,18 @@ import TaskGraph
 final class AgentSession {
   let original: Board
   let board: GraphBoard<Board.Part, String>
-  private var workers: [AgentID: Task<Void, Never>] = [:]
+  private var workers: [RunnerID: Task<Void, Never>] = [:]
 
   init(_ original: Board) {
     self.original = original
     board = GraphBoard(graph: original.plan)
   }
 
-  func isActive(_ id: AgentID) -> Bool { workers[id] != nil }
+  func isActive(_ id: RunnerID) -> Bool { workers[id] != nil }
 
   /// Simulates one operation per worker. All work acquisition and completion
   /// goes through the same board as a person's edits.
-  func start(_ id: AgentID) {
+  func start(_ id: RunnerID) {
     guard workers[id] == nil else { return }
     workers[id] = Task { [board] in
       await TaskRunner(id: id, maxConcurrentTasks: 1).run(on: board) { _, _ in
@@ -27,7 +27,7 @@ final class AgentSession {
     }
   }
 
-  func stop(_ id: AgentID) async {
+  func stop(_ id: RunnerID) async {
     guard let worker = workers[id] else { return }
     worker.cancel()
     await worker.value

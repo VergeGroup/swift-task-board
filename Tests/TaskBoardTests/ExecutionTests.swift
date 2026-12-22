@@ -126,7 +126,7 @@ struct ExecutionTests {
     #expect(await board.graph[publish]?.isReady == false)
     try await board.assign(draft, to: "editor")
     try await board.retry(draft)
-    await #expect(throws: TaskGraphError.assignedToAnotherAgent(draft)) {
+    await #expect(throws: TaskGraphError.assignedToAnotherRunner(draft)) {
       try await board.complete(draft, by: "other")
     }
     try await board.complete(draft, by: "editor")

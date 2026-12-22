@@ -22,7 +22,7 @@ public enum TaskGraphError: Error, Equatable {
   /// The requested operation is incompatible with the task's current status.
   case invalidStatus(TaskNodeID)
   /// Another participant has been assigned this task.
-  case assignedToAnotherAgent(TaskNodeID)
+  case assignedToAnotherRunner(TaskNodeID)
   /// The supplied claim no longer identifies the active attempt.
   case staleClaim(TaskNodeID)
 }
@@ -42,8 +42,8 @@ public struct TaskGraph<Key, Work> {
     public fileprivate(set) var work: Work
     public fileprivate(set) var dependencies: Set<TaskNodeID>
 
-    /// The participant to whom the task is reserved. A nil value allows any agent.
-    public fileprivate(set) var assignee: AgentID?
+    /// The participant to whom the task is reserved. A nil value allows any runner.
+    public fileprivate(set) var assignee: RunnerID?
 
     /// The current attempt or result, independent of any explicit assignment.
     public fileprivate(set) var status: TaskStatus = .pending
@@ -64,7 +64,7 @@ public struct TaskGraph<Key, Work> {
   private var entries: [TaskNodeID: Node] = [:]
   private var successors: [TaskNodeID: Set<TaskNodeID>] = [:]
 
-  /// Pending nodes with no unfinished prerequisites, including those reserved for an agent.
+  /// Pending nodes with no unfinished prerequisites, including those reserved for a runner.
   public private(set) var readyIDs: Set<TaskNodeID> = []
 
   /// Creates an empty graph.
@@ -132,7 +132,7 @@ public struct TaskGraph<Key, Work> {
   /// - Throws: ``TaskGraphError/unknownNode(_:)`` for a missing dependency.
   @discardableResult
   public mutating func insert(
-    key: Key, work: Work, dependsOn dependencies: Set<TaskNodeID>, assignee: AgentID? = nil
+    key: Key, work: Work, dependsOn dependencies: Set<TaskNodeID>, assignee: RunnerID? = nil
   ) throws -> TaskNodeID {
     for id in dependencies where entries[id] == nil {
       throw TaskGraphError.unknownNode(id)
@@ -142,7 +142,7 @@ public struct TaskGraph<Key, Work> {
 
   /// Appends work whose predecessors have already been resolved by the builder.
   mutating func append(
-    key: Key, work: Work, dependencies: Set<TaskNodeID>, assignee: AgentID?
+    key: Key, work: Work, dependencies: Set<TaskNodeID>, assignee: RunnerID?
   ) -> TaskNodeID {
     let id = TaskNodeID()
     append(Node(
@@ -303,8 +303,8 @@ public struct TaskGraph<Key, Work> {
 // MARK: Claims and progress
 
 extension TaskGraph {
-  /// Reserves pending or failed work for an agent, or clears the reservation with nil.
-  public mutating func assign(_ id: TaskNodeID, to assignee: AgentID?) throws {
+  /// Reserves pending or failed work for a runner, or clears the reservation with nil.
+  public mutating func assign(_ id: TaskNodeID, to assignee: RunnerID?) throws {
     _ = try editableNode(id)
     entries[id]?.assignee = assignee
   }
@@ -313,13 +313,13 @@ extension TaskGraph {
   ///
   /// A task with an explicit assignment can only be claimed by its assignee.
   /// The claim remains valid until finished, released, failed, or recovered.
-  public mutating func claim(_ id: TaskNodeID, by agentID: AgentID) throws -> TaskClaim {
+  public mutating func claim(_ id: TaskNodeID, by runnerID: RunnerID) throws -> TaskClaim {
     let node = try pendingNode(id)
     guard node.isReady else { throw TaskGraphError.unresolvedDependencies(id) }
-    if let assignee = node.assignee, assignee != agentID {
-      throw TaskGraphError.assignedToAnotherAgent(id)
+    if let assignee = node.assignee, assignee != runnerID {
+      throw TaskGraphError.assignedToAnotherRunner(id)
     }
-    let claim = TaskClaim(taskID: id, agentID: agentID)
+    let claim = TaskClaim(taskID: id, runnerID: runnerID)
     entries[id]?.status = .running(claim)
     readyIDs.remove(id)
     return claim
@@ -343,7 +343,7 @@ extension TaskGraph {
   @discardableResult
   public mutating func finish(_ claim: TaskClaim) throws -> Set<TaskNodeID> {
     try validate(claim)
-    entries[claim.taskID]?.status = .completed(by: claim.agentID)
+    entries[claim.taskID]?.status = .completed(by: claim.runnerID)
     var released: Set<TaskNodeID> = []
     for id in successors[claim.taskID] ?? [] {
       entries[id]?.completedDependencyCount += 1
@@ -423,18 +423,18 @@ extension TaskGraph.Node: Codable where Key: Codable, Work: Codable {
     work = try values.decode(Work.self, forKey: .work)
     dependencies = try values.decode(Set<TaskNodeID>.self, forKey: .dependencies)
     // Snapshots written before claims were introduced contain only the fields above.
-    assignee = try values.decodeIfPresent(AgentID.self, forKey: .assignee)
+    assignee = try values.decodeIfPresent(RunnerID.self, forKey: .assignee)
     status = try values.decodeIfPresent(TaskStatus.self, forKey: .status) ?? .pending
     completedDependencyCount = try values.decodeIfPresent(
       Int.self, forKey: .completedDependencyCount
     ) ?? 0
 
     switch status {
-    case .running(let claim) where claim.taskID != id || (assignee != nil && claim.agentID != assignee):
+    case .running(let claim) where claim.taskID != id || (assignee != nil && claim.runnerID != assignee):
       throw DecodingError.dataCorruptedError(
         forKey: .status, in: values, debugDescription: "The claim must match its task and assignment."
       )
-    case .completed(let agent) where assignee != nil && agent != assignee:
+    case .completed(let runner) where assignee != nil && runner != assignee:
       throw DecodingError.dataCorruptedError(
         forKey: .status, in: values, debugDescription: "Only the assignee can complete reserved work."
       )
@@ -484,7 +484,7 @@ extension TaskGraph {
   /// Only the package's snapshot reader can supply an existing identity.
   package mutating func restore(
     id: TaskNodeID, key: Key, work: Work, dependencies: Set<TaskNodeID>,
-    assignee: AgentID?, status: TaskStatus
+    assignee: RunnerID?, status: TaskStatus
   ) throws {
     guard entries[id] == nil else { throw TaskGraphError.invalidStatus(id) }
     for dependency in dependencies where entries[dependency] == nil {
@@ -495,8 +495,8 @@ extension TaskGraph {
       throw TaskGraphError.unresolvedDependencies(id)
     }
     if case .running = status { throw TaskGraphError.invalidStatus(id) }
-    if case .completed(let agent) = status, let assignee, assignee != agent {
-      throw TaskGraphError.assignedToAnotherAgent(id)
+    if case .completed(let runner) = status, let assignee, assignee != runner {
+      throw TaskGraphError.assignedToAnotherRunner(id)
     }
     append(Node(
       id: id, key: key, work: work, dependencies: dependencies,

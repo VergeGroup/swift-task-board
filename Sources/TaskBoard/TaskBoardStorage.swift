@@ -16,7 +16,7 @@ public struct TaskBoardSnapshot: Codable, Sendable, Equatable {
     public let task: EncodedTask
     public let dependencies: Set<TaskNodeID>
     public let waitsForTermination: Bool
-    public let assignee: AgentID?
+    public let assignee: RunnerID?
     public let status: TaskStatus
     public let priority: UInt8
   }

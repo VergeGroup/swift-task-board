@@ -1,7 +1,7 @@
 /// One keyed item of work in a task graph declaration.
 public struct Step<Key, Work> {
   fileprivate enum Content {
-    case item(Key, Work, AgentID?)
+    case item(Key, Work, RunnerID?)
     case serial([Step])
     case parallel([Step])
     case graph(TaskGraph<Key, Work>)
@@ -9,8 +9,8 @@ public struct Step<Key, Work> {
 
   fileprivate let content: Content
 
-  /// Declares work and optionally reserves it for a person or agent.
-  public init(key: Key, work: Work, assignee: AgentID? = nil) {
+  /// Declares work and optionally reserves it for a person or runner.
+  public init(key: Key, work: Work, assignee: RunnerID? = nil) {
     content = .item(key, work, assignee)
   }
 

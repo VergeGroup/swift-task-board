@@ -117,7 +117,7 @@ import Testing
     try board.apply(.add("Task", assignee: "Agent A"))
     let id = try #require(board.selection)
     #expect(board.plan[id]?.canCompleteByHand == false)
-    #expect(throws: TaskGraphError.assignedToAnotherAgent(id)) { try board.apply(.finish(id)) }
+    #expect(throws: TaskGraphError.assignedToAnotherRunner(id)) { try board.apply(.finish(id)) }
     let claim = try board.plan.claim(id, by: "Agent A")
     try board.plan.save(claim, work: "Halfway")
     let data = try JSONEncoder().encode(board)
@@ -141,10 +141,10 @@ import Testing
     for agent in Board.agents { session.start(agent) }
     _ = try await session.apply(.finish(review))
 
-    var worker: AgentID?
+    var worker: RunnerID?
     for await snapshot in updates {
       if case .running(let claim) = snapshot[publish]?.status {
-        worker = claim.agentID
+        worker = claim.runnerID
         break
       }
     }

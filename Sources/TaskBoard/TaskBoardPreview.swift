@@ -76,7 +76,7 @@ private struct TaskBoardPreview: View {
           case .pending:
             Text(node.isReady ? "Waiting for runner" : "Waiting").foregroundStyle(.secondary)
           case .running(let claim):
-            Label(claim.agentID.rawValue, systemImage: "play.fill").foregroundStyle(.orange)
+            Label(claim.runnerID.rawValue, systemImage: "play.fill").foregroundStyle(.orange)
           case .completed(let participant):
             Label(participant.rawValue, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
           case .failed:
