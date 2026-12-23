@@ -1,6 +1,6 @@
 # Swift Task Board
 
-Submit Swift tasks by key, control overlapping work and resume from saved checkpoints. TaskBoard owns the workers. Keep structured concurrency inside each operation. For work that spans lifetimes, use graph edges to schedule when each task can start.
+Submit Swift tasks by key, control overlapping work and resume from saved checkpoints.
 
 [![CI](https://github.com/VergeGroup/swift-task-board/actions/workflows/ci.yml/badge.svg)](https://github.com/VergeGroup/swift-task-board/actions/workflows/ci.yml)
 
@@ -16,7 +16,22 @@ let status = try await preview.value
 print(status)
 ```
 
-For example, a production team can upload audio and artwork while a person reviews the notes. Publishing requires all three steps to succeed. Here is the plan as data for the [GraphBoard example](#run-a-worker-and-finish-a-review).
+## Design principles
+
+**TaskBoard controls when work runs. Swift controls how the work is performed.**
+
+Each task is a self-contained unit of work. To decide where one task ends and another begins, ask **“Can the second operation still run if the first one fails?”**
+
+- **If it needs the first operation’s result or success**, keep both steps in one closure or `perform` method. For example, upload an image and pass the returned URL to the publishing step. With `try await`, an upload error skips publication. Use `async let` or a task group for independent steps within that operation.
+- **If it only needs to wait for the first operation to end**, submit separate tasks and [order them on the board](#order-work-across-tasks). A `TaskBoard` edge carries no value or error. A cleanup task can run even if the upload failed.
+
+The task owns its inputs, intermediate values, retry logic and checkpoints. A [runner](#provide-dependencies-with-a-taskrunner) supplies services such as an API client. The board schedules unfinished tasks, enforces concurrency limits and [persists resumable work](#resume-from-a-checkpoint).
+
+## Examples
+
+For a quick demo of `TaskBoard`, open [TaskBoardPreview.swift](Sources/TaskBoard/TaskBoardPreview.swift) in the root package's Xcode Canvas. Click **Drain** while the cover uploads, then **Complete** the review. The current upload finishes and publication waits. Click **Connect** to resume publishing or **Reset** to start over.
+
+The separate [GraphBoard example](#run-a-worker-and-finish-a-review) uses external workers and retains outcomes. A production team can upload audio and artwork while a person reviews the notes. On `GraphBoard`, publishing waits for all three steps to succeed.
 
 ```swift
 import TaskGraph
@@ -32,8 +47,6 @@ let episode = TaskGraph<String, String> {
 ```
 
 ![Two agents have finished the uploads. The board is waiting for a person to review the notes.](Examples/TaskGraphBoard/Images/LiveAgents.png)
-
-For a quick demo, open [TaskBoardPreview.swift](Sources/TaskBoard/TaskBoardPreview.swift) in the root package's Xcode Canvas. Click **Drain** while the cover uploads, then **Complete** the review. The current upload finishes and publication waits. Click **Connect** to resume publishing or **Reset** to start over.
 
 For the full editor, try [TaskGraphBoard](Examples/TaskGraphBoard). Open the example's `Package.swift` in Xcode and choose **Live agents** in the [BoardView preview](Examples/TaskGraphBoard/Sources/TaskGraphBoard/Views/BoardView.swift). After the uploads finish, select **Complete Task** on the review. One agent takes the publication task while the other waits. The example simulates the work locally.
 
@@ -95,7 +108,7 @@ Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")`
 
 ### Order work across tasks
 
-Each edge in a `TaskBoard.Graph` means “wait until this task ends.” A successor can run after its predecessors succeed, fail or finish cancellation cleanup. A stopped attempt stays pending and keeps its place. Pass a plan to `try TaskBoard(graph: plan, schema: schema)`, then call `board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
+Each edge in a plan submitted to `TaskBoard` means “wait until this task ends.” A successor can run after its predecessors succeed, fail or finish cancellation cleanup. A stopped attempt stays pending and keeps its place. Pass a plan to `try TaskBoard(graph: plan, schema: schema)`, then call `board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
 
 When publishing requires a successful upload, express that dependency inside one operation. Swift propagates the error to the caller and skips publication if the upload throws.
 
@@ -297,7 +310,7 @@ let uploads = graph.count(matching: .key("upload"))
 let needsAttention = graph.contains(matching: .failed)
 ```
 
-**Dependencies** wait for every node selected at insertion, even when using `.anyOf`. Completed matches already satisfy their edges. Failed matches block until resolved. An empty selection allows immediate execution. Only the selected IDs are saved. To re-evaluate explicitly, use `try await board.setDependencies(.key("upload"), for: publish)` while publication is pending. This replaces all prerequisites, excludes the target itself and rejects cycles.
+**Dependencies on GraphBoard** wait for every node selected at insertion, even when using `.anyOf`. Completed matches already satisfy their edges. Failed matches block until resolved. An empty selection allows immediate execution. Only the selected IDs are saved. To re-evaluate explicitly, use `try await board.setDependencies(.key("upload"), for: publish)` while publication is pending. This replaces all prerequisites, excludes the target itself and rejects cycles.
 
 **Worker filters** apply to future arrivals too. Use `matching: .key("upload")` with `runner.run(on:matching:perform:)` or `board.claimNext(for:matching:)`. Workers only receive ready work they are eligible to claim. A reservation and an active claim are separate, so `.assigned(to:)` tests the reservation.
 
