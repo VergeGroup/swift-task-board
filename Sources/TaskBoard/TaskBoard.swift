@@ -1,7 +1,12 @@
 import Foundation
 import TaskGraph
 
-/// Owns a graph of executable tasks, their workers and an optional durable store.
+/// Owns unfinished work, its workers and an optional durable store.
+///
+/// Edges control when work can start. Returning or throwing removes the task
+/// and releases its successors. Use Swift concurrency inside one operation
+/// when a later step needs a value or requires an earlier step to succeed.
+/// Stopping the board preserves interrupted work for restart.
 ///
 /// Reads return the latest committed graph. Submissions enter a FIFO trampoline
 /// synchronously. Only that trampoline writes the graph, even across a suspended
@@ -23,26 +28,16 @@ public final class TaskBoard: Sendable {
     var board: BoardState
     var registrations: [Registration]
     var enabled: Bool
-    var lastSaved = TaskBoardSnapshot(version: 1, tasks: [])
+    /// A clean snapshot for write deduplication. Drop stale payloads when
+    /// importing legacy history or when a worker's final write fails.
+    var lastSaved: TaskBoardSnapshot?
     var storageError: (any Error)?
     var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
-    var workers: [TaskNodeID: Task<Void, Never>] = [:]
-    var handles: [TaskNodeID: TaskHandle] = [:]
-    /// Closures accepted by the trampoline that have yet to reach the graph.
-    var submissions: [TaskNodeID: (key: String, handle: TaskHandle)] = [:]
-    /// Submissions cancelled by a later command in the queue. Each must still be
-    /// admitted at its own position so its mode can act on earlier work.
-    var cancelledSubmissions: Set<TaskNodeID> = []
+    var runtimes: [TaskNodeID: TaskRuntime] = [:]
     var drains: [RunnerID: Task<Void, Never>] = [:]
     var scheduleRequested = false
     var closed = false
     var finalized = false
-
-    /// Whether a closure's result has been given up, even if its command is still queued.
-    func isCancelled(_ id: TaskNodeID) -> Bool {
-      cancelledSubmissions.contains(id) || handles[id]?.isCancelled() == true
-        || submissions[id]?.handle.isCancelled() == true
-    }
 
     /// Recheck these conditions when a queued schedule request reaches the front.
     var canSchedule: Bool {
@@ -55,41 +50,27 @@ public final class TaskBoard: Sendable {
     TaskRunner(id: "board", maxConcurrentTasks: .max)
   }
 
-  /// Which tasks remain in the graph after their last attempt.
-  public enum Retention: Sendable {
-    /// Keep completed tasks for history and failed tasks for a retry. A failed
-    /// closure keeps its captures, including an owner that holds this board.
-    case all
-    /// Remove tasks once they complete or fail and release their closures.
-    /// Handles still deliver results and errors. Failed tasks cannot be retried.
-    case unfinished
-  }
-
   /// Creates an empty in-memory board. Pass an empty runner list for manual execution.
-  public init(
-    schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner],
-    retention: Retention = .all
-  ) {
+  public init(schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]) {
     self.schema = schema
     self.storage = nil
-    var board = BoardState()
-    board.retention = retention
     self.state = TaskLock(State(
-      board: board, registrations: Registration.initial(runners), enabled: true))
+      board: BoardState(), registrations: Registration.initial(runners), enabled: true))
   }
 
   /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
+  /// Completed and failed nodes both satisfy their outgoing edges and leave the plan.
   public init(
     graph: Graph, schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]
   ) throws {
-    for node in graph.nodes { try schema.validate(node.work) }
+    let plan = try BoardState(graph: graph, schema: schema)
     self.schema = schema
     self.storage = nil
     self.state = TaskLock(State(
-      board: BoardState(graph: graph), registrations: Registration.initial(runners), enabled: false))
+      board: plan, registrations: Registration.initial(runners), enabled: false))
   }
 
-  /// Validates the entire snapshot before a worker can start.
+  /// Validates the snapshot structure and decodes only work that can still run.
   public init(
     restoring snapshot: TaskBoardSnapshot, schema: TaskSchema,
     storage: TaskBoardStorage? = nil, schemaMismatchPolicy: SchemaMismatchPolicy,
@@ -103,10 +84,11 @@ public final class TaskBoard: Sendable {
       onFailure: onRestorationFailure)
     self.state = TaskLock(State(
       board: restored, registrations: Registration.initial(runners), enabled: false,
-      lastSaved: snapshot))
+      lastSaved: snapshot.tasks.count == restored.graph.count ? snapshot : nil))
   }
 
-  /// Opens a durable board. An absent snapshot creates a new board. Load errors propagate.
+  /// Opens a durable board. An absent snapshot creates a new board.
+  /// If restoration drops records, the reduced snapshot must save before execution.
   public static func open(
     schema: TaskSchema, storage: TaskBoardStorage, schemaMismatchPolicy: SchemaMismatchPolicy,
     runners: [TaskRunner] = [TaskBoard.standardRunner],
@@ -117,18 +99,20 @@ public final class TaskBoard: Sendable {
       restoring: snapshot, schema: schema, storage: storage,
       schemaMismatchPolicy: schemaMismatchPolicy, runners: runners,
       onRestorationFailure: onRestorationFailure)
+    // Rewrite legacy history and discarded records before starting any workers.
+    if board.state.withLock({ $0.lastSaved == nil }) { try await board.flush() }
     board.start()
     return board
   }
 
   deinit {
-    let (workers, handles, observers) = state.withLock { ($0.workers, $0.handles, $0.observers) }
-    for worker in workers.values { worker.cancel() }
-    for handle in handles.values { handle.invalidate() }
+    let (runtimes, observers) = state.withLock { ($0.runtimes, $0.observers) }
+    for runtime in runtimes.values { runtime.worker?.cancel() }
+    for runtime in runtimes.values { runtime.handle?.invalidate() }
     for observer in observers.values { observer.finish() }
   }
 
-  /// The most recent committed graph. Queued commands are not yet visible.
+  /// The most recent committed unfinished work, including cancellation cleanup.
   public var graph: Graph { state.withLock { $0.board.graph } }
 
   /// Counts committed pending and running tasks, excluding cancellation cleanup.
@@ -142,9 +126,9 @@ public final class TaskBoard: Sendable {
   /// it does not wait for a commit to include a submission or to exclude a cancelled
   /// handle. A closure stops counting before its handle returns the result.
   public func isRunning(key: String) -> Bool {
-    let state = state.withLock { $0 }
-    return state.submissions.contains { $0.value.key == key && !state.isCancelled($0.key) }
-      || state.board.active(.key(key)).contains { !state.isCancelled($0) }
+    let (runtimes, board) = state.withLock { ($0.runtimes, $0.board) }
+    return runtimes.values.contains { $0.queuedKey == key && !$0.isCancelled }
+      || board.active(.key(key)).contains { runtimes[$0]?.isCancelled != true }
   }
 
   /// Yields the current graph immediately and coalesces changes for slow readers.
@@ -171,16 +155,11 @@ public final class TaskBoard: Sendable {
   /// Blocked work or a missing runner may require intervention.
   public func waitForAll() async {
     let ids = await trampoline.barrier { [self] in
-      graph.ids(matching: .anyOf(.pending, .running))
+      graph.ids(matching: .all)
     }
     guard !ids.isEmpty else { return }
     for await update in graphs() {
-      if ids.allSatisfy({ id in
-        switch update[id]?.status {
-        case .pending, .running: false
-        default: true
-        }
-      }) { return }
+      if ids.allSatisfy({ update[$0] == nil }) { return }
     }
   }
 
@@ -246,8 +225,15 @@ public final class TaskBoard: Sendable {
     let (previous, observers) = state.withLock { state in
       let previous = state.board
       state.board = next
-      if let storageFailure { state.storageError = storageFailure }
-      if let worker { state.workers.removeValue(forKey: worker) }
+      if let storageFailure {
+        state.lastSaved = nil
+        state.storageError = storageFailure
+      }
+      if let worker {
+        // A stopped closure keeps its handle for the next attempt. Work without
+        // a caller owns no runtime resources between attempts.
+        state.runtimes[worker] = state.runtimes[worker]?.handle.map(TaskRuntime.waiting)
+      }
       return (previous, state.observers)
     }
     withExtendedLifetime(previous) {
@@ -269,10 +255,10 @@ public final class TaskBoard: Sendable {
   public func stop() async {
     let current = state.withLock { state in
       state.enabled = false
-      return state.workers
+      return state.runtimes.values.compactMap(\.worker)
     }
-    for worker in current.values { worker.cancel() }
-    for worker in current.values { await worker.value }
+    for worker in current { worker.cancel() }
+    for worker in current { await worker.value }
   }
 
   /// Closes admission, waits for cleanup and persists the last checkpoint.
@@ -285,15 +271,14 @@ public final class TaskBoard: Sendable {
     for drain in drains.values { await drain.value }
     try await trampoline.perform { [self] in
       guard !state.withLock({ $0.finalized }) else { return }
-      let (registrations, handles) = state.withLock { state in
-        let resources = (state.registrations, state.handles)
+      let (registrations, runtimes) = state.withLock { state in
+        let resources = (state.registrations, state.runtimes)
         state.registrations = []
-        state.handles = [:]
-        state.cancelledSubmissions = []
+        state.runtimes = [:]
         return resources
       }
       withExtendedLifetime(registrations) {
-        for handle in handles.values { handle.invalidate() }
+        for runtime in runtimes.values { runtime.handle?.invalidate() }
       }
       try await persist(state.withLock { $0.board }, force: true)
       clearStorageError()

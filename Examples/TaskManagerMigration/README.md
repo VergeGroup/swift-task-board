@@ -36,12 +36,12 @@ try await board.shutdown()
 
 | Existing behavior | What to check when moving it |
 | --- | --- |
-| `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Filter snapshots by key **and status** because completed nodes remain. Use stable string keys and `board.count(query:)` for active work. |
+| `TaskKey`, `count`, `exists` and queries | Keys group work. Each board insertion gets a distinct `TaskNodeID`. Use stable string keys and `board.count(query:)` for active work. |
 | `isRunning(for:)` | Use `board.isRunning(key:)`. Both include work accepted earlier in the same turn. |
-| Finished operations | The manager releases them. Use `TaskBoard(retention: .unfinished)` for the same lifetime, especially when closures capture the board's owner. |
+| Finished operations | Both release finished work. Read results and errors from the returned handle. Retry recoverable errors inside the operation. |
 | Releasing the owner | The manager lets running work finish. The board cancels it. Keep the board alive until the work ends. |
 | `.concurrent` | Independent nodes can run together. Choose `maxConcurrentTasks` per runner and task type. A single worker gives no FIFO guarantee. |
-| `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. The board mode has the same termination rule. Use explicit graph dependencies when successors require success. A failed prerequisite blocks them until a successful retry or an explicit edit. |
+| `.waitForExisting` (formerly `.waitInCurrent`) | The manager waits for termination even on failure. The board mode has the same termination rule. Explicit edges in a `TaskBoard` plan follow this rule too. Keep steps that require earlier results in one operation using `try await`. The lower-level `GraphBoard` keeps successors blocked after a failure for explicit retry. |
 | `.cancelExisting` (formerly `.dropCurrent`), `cancel(key:)` | Use the corresponding board mode or `board.cancel(key:)`. Await the request’s `.value` to check the write. Cancellation is cooperative and cleanup can overlap replacement. Handle stale results at the effect boundary. |
 | `.discardIfBusy` (formerly `.dropIfBusy`) | Use `.discardIfBusy` on the board. A rejected closure throws `CancellationError` through its handle. An awaited `insert` throws at registration. |
 | Typed task handles | Both `manager.task` and `board.task` return `Task<Value, Error>` synchronously. Await `.value` for the result or call `.cancel()` for this submission only. A graph read immediately after submission can still show the previous commit. Use `try await board.insert` for a committed node ID. |

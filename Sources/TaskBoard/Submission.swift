@@ -89,8 +89,12 @@ extension TaskBoard {
 }
 
 extension BoardState {
+  func activeKey(for id: TaskNodeID) -> String? {
+    cancelling.contains(id) ? nil : graph[id]?.key
+  }
+
   func active(_ query: TaskBoard.Query) -> Set<TaskNodeID> {
-    graph.ids(matching: .allOf(.anyOf(.pending, .running), query)).subtracting(cancelling)
+    graph.ids(matching: query).subtracting(cancelling)
   }
 
   /// Retain running claims through cancellation cleanup. A replacement never
@@ -109,35 +113,11 @@ extension BoardState {
     try graph.cancel(id)
     cancelling.remove(id)
     priorities.removeValue(forKey: id)
-    waitsForTermination.remove(id)
   }
 
-  /// Completed operations cannot be retried. Release their captures while
-  /// retaining the node for history and dependency tracking.
+  /// Release the claim and remove its node in the same unpublished edit.
   mutating func finish(_ claim: TaskClaim) throws {
-    if retention == .unfinished {
-      try graph.release(claim)
-      try remove(claim.taskID)
-      return
-    }
-    if case .transient = graph[claim.taskID]?.work {
-      try graph.save(claim, work: .transient(AnyTransientTask { context in
-        throw TaskGraphError.invalidStatus(context.taskID)
-      }))
-    }
-    try graph.finish(claim)
-  }
-
-  /// A failed attempt satisfies a submission wait. Structural dependencies
-  /// declared in a graph still require a successful completion.
-  mutating func fail(_ claim: TaskClaim, message: String) throws {
-    try graph.fail(claim, message: message)
-    for id in graph.dependents(of: claim.taskID) where waitsForTermination.contains(id) {
-      if let node = graph[id] {
-        try graph.setDependencies(node.dependencies.subtracting([claim.taskID]), for: id)
-      }
-    }
-    // Submission modes only create termination waits, so no successor still needs this result.
-    if retention == .unfinished { try remove(claim.taskID) }
+    try graph.release(claim)
+    try remove(claim.taskID)
   }
 }

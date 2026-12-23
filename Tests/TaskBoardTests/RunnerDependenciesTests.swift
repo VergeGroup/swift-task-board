@@ -8,13 +8,12 @@ import Testing
 struct RunnerDependenciesTests {
   /// A process-local service that cannot be encoded into a task.
   private actor Log {
+    let checkpoint = Gate()
     var entries: [String] = []
     func append(_ entry: String) { entries.append(entry) }
   }
 
-  private enum Failure: Error { case offline }
-
-  /// Commits the first page before simulating a lost connection.
+  /// Suspends after saving the first page so the board can interrupt the attempt.
   private struct Upload: PersistentTask {
     static let typeID = "upload"
 
@@ -31,7 +30,8 @@ struct RunnerDependenciesTests {
       if page == 0 {
         page += 1
         try await context.save(self)
-        throw Failure.offline
+        await services.log.checkpoint.open()
+        try await Task.sleep(for: .seconds(60))
       }
     }
   }
@@ -69,7 +69,7 @@ struct RunnerDependenciesTests {
       #expect(context.runnerID == "other")
     }
     for await graph in board.graphs() {
-      if graph[plain]?.status.isCompleted == true { break }
+      if graph[plain] == nil { break }
     }
     #expect(board.graph[refresh]?.status == .pending)
     #expect(board.graph[report]?.status == .pending)
@@ -83,8 +83,8 @@ struct RunnerDependenciesTests {
     #expect(runner.dependencies.resolve(Log.self) === log)
     #expect(board.register(runner))
     await board.waitForAll()
-    #expect(board.graph[refresh]?.status == .completed(by: "app"))
-    #expect(board.graph[report]?.status == .completed(by: "app"))
+    #expect(board.graph[refresh] == nil)
+    #expect(board.graph[report] == nil)
     #expect(await log.entries.sorted() == ["refresh:new", "report"])
   }
 
@@ -102,7 +102,7 @@ struct RunnerDependenciesTests {
     await board.unregister(selected.id)
     #expect(board.register(selected, matching: .key("refresh")))
     await board.waitForAll()
-    #expect(board.graph[id]?.status == .completed(by: selected.id))
+    #expect(board.graph[id] == nil)
     #expect(await log.entries == ["refresh:session"])
   }
 
@@ -121,7 +121,7 @@ struct RunnerDependenciesTests {
     #expect(board.graph.readyIDs == [ids[1]])
     board.register(TaskRunner(id: "publisher") { log })
     await board.waitForAll()
-    #expect(board.graph[ids[1]]?.status == .completed(by: "publisher"))
+    #expect(board.graph[ids[1]] == nil)
     #expect(await log.entries == ["publish"])
   }
 
@@ -136,10 +136,7 @@ struct RunnerDependenciesTests {
     original.register(TaskRunner(id: "first") {
       Upload.Dependencies(log: first, session: "old-secret")
     })
-    await original.waitForAll()
-    #expect(original.graph[id]?.status == .failed("offline"))
-    await original.unregister("first")
-    try await original.retry(id)
+    await first.checkpoint.wait()
     try await original.shutdown()
 
     let snapshot = try #require(try await storage.load())
@@ -156,7 +153,7 @@ struct RunnerDependenciesTests {
       Upload.Dependencies(log: second, session: "new-secret")
     })
     await restored.waitForAll()
-    #expect(restored.graph[id]?.status == .completed(by: "second"))
+    #expect(restored.graph[id] == nil)
     #expect(await first.entries == ["first:old-secret:0"])
     #expect(await second.entries == ["second:new-secret:1"])
     try await restored.shutdown()
@@ -170,17 +167,17 @@ struct RunnerDependenciesTests {
     board.register(TaskRunner(id: "worker") {
       Upload.Dependencies(log: log, session: "v1")
     })
-    await board.waitForAll()
-    #expect(board.graph[id]?.status == .failed("offline"))
+    await log.checkpoint.wait()
+    await board.stop()
     #expect(try board.snapshot().tasks.isEmpty)
     await board.unregister("worker")
-    try await board.retry(id)
     #expect(board.graph[id]?.status == .pending)
     board.register(TaskRunner(id: "worker") {
       Upload.Dependencies(log: log, session: "v2")
     })
+    board.start()
     await board.waitForAll()
-    #expect(board.graph[id]?.status == .completed(by: "worker"))
+    #expect(board.graph[id] == nil)
     #expect(await log.entries == ["worker:v1:0", "worker:v2:1"])
     #expect(try board.snapshot().tasks.isEmpty)
   }
@@ -196,7 +193,8 @@ struct RunnerDependenciesTests {
       })
     }
     let id = try await board.insert(key: "upload", task: Upload())
-    await board.waitForAll()
+    await service?.checkpoint.wait()
+    await board.stop()
     let retained = board.graph
     #expect(service != nil)
     await board.unregister("local")
@@ -207,7 +205,7 @@ struct RunnerDependenciesTests {
       try #require(ContinuousClock.now < deadline)
       await Task.yield()
     }
-    #expect(retained[id]?.status == .failed("offline"))
+    #expect(retained[id]?.status == .pending)
     #expect(try board.snapshot().tasks.first?.id == id)
   }
 }

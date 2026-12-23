@@ -105,46 +105,32 @@ extension TaskBoard {
     let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
       try await operation(value)
     }
-    state.withLock { $0.submissions[id] = (key, handle) }
-    // Reserve the position here. Starting a separate task to submit would let
-    // consecutive calls with the same key enter the queue out of order.
-    trampoline.enqueue { [self] in
-      // The graph takes over before the entry goes away, so isRunning sees no gap.
-      defer {
-        let submission = state.withLock { state in
-          if state.handles[id] == nil { state.cancelledSubmissions.remove(id) }
-          return state.submissions.removeValue(forKey: id)
-        }
-        withExtendedLifetime(submission) {}
-      }
+    let command: AsyncTrampoline.Command = { [self] in
       do {
-        // Check both at once. A later command records its mark before it cancels the handle.
-        let isAdmissible = state.withLock {
-          $0.cancelledSubmissions.contains(id) || !handle.isCancelled()
+        guard state.withLock({ $0.runtimes[id]?.shouldAdmit == true }) else {
+          throw CancellationError()
         }
-        guard isAdmissible else { throw CancellationError() }
         try await admit(id, key, mode, priority, assignee, .transient(work))
-        state.withLock { $0.handles[id] = handle }
-      } catch is CancellationError {
-        handle.invalidate()
+        state.withLock { $0.runtimes[id]?.markCommitted() }
       } catch {
-        reply.finish(.failure(error))
+        state.withLock { $0.runtimes[id] = nil }
+        if error is CancellationError {
+          handle.invalidate()
+        } else {
+          reply.finish(.failure(error))
+        }
       }
     }
-    return task
-  }
-
-  /// Runtime-only access to the task awaiting one transient operation.
-  struct TaskHandle: Sendable {
-    let isCancelled: @Sendable () -> Bool
-    let cancel: @Sendable () -> Void
-    let allowsManualCompletion: Bool
-    let reply: TaskReply
-
-    func invalidate() {
-      cancel()
-      reply.finish(.failure(CancellationError()))
+    // Publish the queued handle and reserve its FIFO position together. A
+    // concurrent cancellation must never observe one without the other.
+    let accepted = state.withLock { state in
+      guard !state.closed else { return false }
+      state.runtimes[id] = .queued(key: key, handle: handle)
+      trampoline.enqueue(command)
+      return true
     }
+    if !accepted { reply.finish(.failure(TaskBoardError.closed)) }
+    return task
   }
 
   private func submit(
@@ -179,7 +165,6 @@ extension TaskBoard {
     try next.graph.insert(
       id: id, key: key, work: work, dependencies: submission.dependencies, assignee: assignee)
     next.priorities[id] = priority
-    if !submission.dependencies.isEmpty { next.waitsForTermination.insert(id) }
     try await commit(next)
     notifyCancellation(submission.cancellations)
   }
@@ -192,7 +177,7 @@ extension TaskBoard {
   /// Await the value to check the storage write.
   @discardableResult
   public func cancelAll() -> Task<Void, Error> {
-    cancel(query: .all, signalling: { _ in true })
+    cancel(target: .all)
   }
 
   /// Cancels pending and running operations with this key.
@@ -200,43 +185,53 @@ extension TaskBoard {
   /// An in-memory board signals closures submitted with `task` before this returns.
   @discardableResult
   public func cancel(key: String) -> Task<Void, Error> {
-    cancel(query: .key(key), signalling: { $0 == key })
+    cancel(target: .key(key))
   }
 
   /// Cancels the registrations matching the query at this position in the queue.
   /// A running worker may continue cleanup after the request has committed.
   @discardableResult
   public func cancel(query: Query) -> Task<Void, Error> {
-    cancel(query: query, signalling: nil)
+    cancel(target: .query(query))
   }
 
-  /// Signals matching closures without waiting for the queue. Only an in-memory
-  /// board can, because a rejected storage write must leave its operations intact.
-  private func cancel(query: Query, signalling matches: (@Sendable (String) -> Bool)?) -> Task<Void, Error> {
-    var signals: [(handle: TaskHandle, worker: Task<Void, Never>?)] = []
-    if storage == nil, let matches {
-      signals = state.withLock { state in
-        guard !state.closed else { return [] }
-        var signals: [(handle: TaskHandle, worker: Task<Void, Never>?)] = []
-        for (id, submission) in state.submissions
-        where matches(submission.key) && !submission.handle.isCancelled() {
-          state.cancelledSubmissions.insert(id)
-          signals.append((submission.handle, nil))
-        }
-        for id in state.board.active(.all) {
-          guard let handle = state.handles[id], let node = state.board.graph[id], matches(node.key)
-          else { continue }
-          signals.append((handle, state.workers[id]))
-        }
-        return signals
+  /// A general query needs committed nodes and may invoke user code. Only
+  /// the key and all-task conveniences can match a closure before admission.
+  private enum CancellationTarget: Sendable {
+    case all
+    case key(String)
+    case query(Query)
+
+    var query: Query {
+      switch self {
+      case .all: .all
+      case .key(let key): .key(key)
+      case .query(let query): query
       }
     }
 
+    /// Reserve cancellations under the lock and deliver the signals after unlocking.
+    func prepareSignals(in state: inout State) -> [TaskRuntime] {
+      if case .query = self { return [] }
+      var signals: [TaskRuntime] = []
+      for (id, runtime) in state.runtimes {
+        guard runtime.handle != nil,
+          let key = runtime.queuedKey ?? state.board.activeKey(for: id)
+        else { continue }
+        if case .key(let target) = self, target != key { continue }
+        if runtime.queuedKey != nil { state.runtimes[id]?.scheduleCancellation() }
+        signals.append(runtime)
+      }
+      return signals
+    }
+  }
+
+  private func cancel(target: CancellationTarget) -> Task<Void, Error> {
     let reply = TaskReply()
-    trampoline.enqueue { [self] in
+    let command: AsyncTrampoline.Command = { [self] in
       do {
         var next = try editableState()
-        let ids = next.active(query)
+        let ids = next.active(target.query)
         try next.cancel(ids)
         try await commit(next)
         notifyCancellation(ids)
@@ -245,11 +240,18 @@ extension TaskBoard {
         reply.finish(.failure(error))
       }
     }
-    // A signal can run a cancellation handler that submits a replacement. The
-    // command above already holds its position, so it cannot match that work.
-    for signal in signals {
-      signal.handle.cancel()
-      signal.worker?.cancel()
+    // Durable writes can fail. Defer their signals until the command commits.
+    // Never evaluate an application-defined query while holding the board lock.
+    let signals = state.withLock { state -> [TaskRuntime] in
+      defer { trampoline.enqueue(command) }
+      guard storage == nil, !state.closed else { return [] }
+      return target.prepareSignals(in: &state)
+    }
+    // User cancellation handlers can enqueue replacements. The cancellation
+    // command already precedes them, and no board lock is held here.
+    for runtime in signals {
+      runtime.handle?.cancel()
+      runtime.worker?.cancel()
     }
     return Task { _ = try await reply.wait() }
   }
@@ -264,7 +266,7 @@ extension TaskBoard {
   /// the same edges as snapshot projection, even while durable writes are paused.
   private func cancelHandle(_ id: TaskNodeID) {
     trampoline.enqueue { [self] in
-      guard var next = state.withLock({ $0.handles[id] == nil ? nil : $0.board }),
+      guard var next = state.withLock({ $0.runtimes[id]?.handle == nil ? nil : $0.board }),
         !next.cancelling.contains(id)
       else { return }
       do { try next.cancel([id]) }
@@ -278,9 +280,9 @@ extension TaskBoard {
   /// reply until cleanup finishes. A pending task can resolve immediately.
   private func notifyCancellation(_ ids: Set<TaskNodeID>) {
     for id in ids {
-      let (worker, handle) = state.withLock { ($0.workers[id], $0.handles[id]) }
-      handle?.cancel()
-      if let worker {
+      let runtime = state.withLock { $0.runtimes[id] }
+      runtime?.handle?.cancel()
+      if let worker = runtime?.worker {
         worker.cancel()
       } else {
         finishHandle(id, .failure(CancellationError()))
@@ -289,11 +291,8 @@ extension TaskBoard {
   }
 
   func finishHandle(_ id: TaskNodeID, _ result: Result<any Sendable, Error>) {
-    let handle = state.withLock { state in
-      state.cancelledSubmissions.remove(id)
-      return state.handles.removeValue(forKey: id)
-    }
-    handle?.reply.finish(result)
+    let runtime = state.withLock { $0.runtimes.removeValue(forKey: id) }
+    runtime?.handle?.reply.finish(result)
   }
 
   // MARK: Graph edits
@@ -319,22 +318,13 @@ extension TaskBoard {
   public func complete(_ id: TaskNodeID, by runner: RunnerID) async throws {
     try await trampoline.perform { [self] in
       var next = try editableState()
-      if state.withLock({ $0.handles[id]?.allowsManualCompletion == false }) {
+      if state.withLock({ $0.runtimes[id]?.handle?.allowsManualCompletion == false }) {
         throw TaskGraphError.invalidStatus(id)
       }
       let claim = try next.graph.claim(id, by: runner)
       try next.finish(claim)
       try await commit(next)
       finishHandle(id, .success(()))
-    }
-  }
-
-  /// Retries failed work. A handle from the failed attempt retains its original error.
-  public func retry(_ id: TaskNodeID) async throws {
-    try await trampoline.perform { [self] in
-      var next = try editableState()
-      try next.graph.retry(id)
-      try await commit(next)
     }
   }
 }

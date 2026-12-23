@@ -155,9 +155,8 @@ struct MigrationTests {
       await queue.start()
     }
     try await next.value
-    #expect(board.graph.count(matching: .completed) == 1)
     #expect(await log.files == ["cleanup", "new"])
-    #expect(board.graph.count == 1)
+    #expect(board.graph.isEmpty)
     try await board.shutdown()
   }
 
@@ -202,7 +201,7 @@ struct MigrationTests {
     await #expect(throws: CancellationError.self) { try await skipped.value }
     await #expect(throws: Failure.offline) { try await after.value }
     let board = await handoff.value
-    #expect(board.graph.count(matching: .failed) == 1)
+    #expect(board.graph.isEmpty)
     try await board.shutdown()
   }
 }

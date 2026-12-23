@@ -1,0 +1,74 @@
+extension TaskBoard {
+  /// Process-local resources owned by one task ID, independent of graph history.
+  ///
+  /// A closure has a handle from synchronous acceptance through its final reply.
+  /// Inserted and restored work only needs a runtime during an attempt.
+  enum TaskRuntime: Sendable {
+    /// The graph cannot supply the key until the submission commits.
+    case queued(key: String, handle: TaskHandle)
+    /// A later board command has reserved cancellation. Apply the queued mode
+    /// in FIFO order, but never start a worker for this submission.
+    case cancellationScheduled(key: String, handle: TaskHandle)
+    /// The graph owns the work. A stopped attempt also returns here.
+    case waiting(TaskHandle)
+    /// The worker owns the attempt until its outcome has been published.
+    case running(worker: Task<Void, Never>, handle: TaskHandle?)
+
+    var handle: TaskHandle? {
+      switch self {
+      case .queued(_, let handle), .cancellationScheduled(_, let handle), .waiting(let handle): handle
+      case .running(_, let handle): handle
+      }
+    }
+
+    var worker: Task<Void, Never>? {
+      guard case .running(let worker, _) = self else { return nil }
+      return worker
+    }
+
+    var queuedKey: String? {
+      switch self {
+      case .queued(let key, _), .cancellationScheduled(let key, _): key
+      case .waiting, .running: nil
+      }
+    }
+
+    var isCancelled: Bool {
+      if case .cancellationScheduled = self { return true }
+      return handle?.isCancelled() == true
+    }
+
+    /// A cancellation by the caller withdraws the mode as well as the work.
+    var shouldAdmit: Bool {
+      switch self {
+      case .queued(_, let handle): !handle.isCancelled()
+      case .cancellationScheduled: true
+      case .waiting, .running: false
+      }
+    }
+
+    mutating func markCommitted() {
+      // A scheduled cancellation stays visible until its command removes the node.
+      if case .queued(_, let handle) = self { self = .waiting(handle) }
+    }
+
+    /// Preserve an earlier withdrawal by the caller if both cancellations race.
+    mutating func scheduleCancellation() {
+      guard case .queued(let key, let handle) = self, !handle.isCancelled() else { return }
+      self = .cancellationScheduled(key: key, handle: handle)
+    }
+  }
+
+  /// Type-erased access to the Swift task awaiting a closure's result.
+  struct TaskHandle: Sendable {
+    let isCancelled: @Sendable () -> Bool
+    let cancel: @Sendable () -> Void
+    let allowsManualCompletion: Bool
+    let reply: TaskReply
+
+    func invalidate() {
+      cancel()
+      reply.finish(.failure(CancellationError()))
+    }
+  }
+}

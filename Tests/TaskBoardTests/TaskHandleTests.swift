@@ -20,7 +20,7 @@ struct TaskHandleTests {
     let board = TaskBoard()
     let job: Task<Int, Error> = board.task(key: "refresh") { 42 }
     #expect(try await job.value == 42)
-    #expect(board.graph.nodes.first?.status == .completed(by: "board"))
+    #expect(board.graph.isEmpty)
     #expect(try await job.value == 42)
     let optional = board.task(key: "nothing") { nil as String? }
     #expect(try await optional.value == nil)
@@ -41,21 +41,21 @@ struct TaskHandleTests {
     #expect(value == 1)
   }
 
-  @Test func errorsSurviveErasureAndRetryDoesNotReplaceTheFirstResult() async throws {
+  @Test func resubmissionDoesNotReplaceTheOriginalError() async throws {
     let attempts = Attempts()
     let board = TaskBoard(runners: [.init(id: "local") { attempts }])
-    let task = board.task(key: "retry", dependencies: Attempts.self) { attempts in
-      guard await attempts.begin() > 1 else { throw Failure.offline }
-      return 42
+    func submit() -> Task<Int, Error> {
+      board.task(key: "send", dependencies: Attempts.self) { attempts in
+        guard await attempts.begin() > 1 else { throw Failure.offline }
+        return 42
+      }
     }
-    await #expect(throws: Failure.offline) { try await task.value }
-    let node = try #require(board.graph.nodes.first)
-    #expect(node.status == .failed("offline"))
-    try await board.retry(node.id)
-    await board.waitForAll()
-    #expect(board.graph[node.id]?.status == .completed(by: "local"))
+    let original = submit()
+    await #expect(throws: Failure.offline) { try await original.value }
+    #expect(board.graph.isEmpty)
+    #expect(try await submit().value == 42)
     #expect(await attempts.count == 2)
-    await #expect(throws: Failure.offline) { try await task.value }
+    await #expect(throws: Failure.offline) { try await original.value }
   }
 
   @Test func cancellationIsScopedToOneRegistrationEvenWhenAKeyIsReused() async throws {
@@ -69,7 +69,7 @@ struct TaskHandleTests {
     #expect(board.count(query: .key("same")) == 1)
     board.register(.init(id: "worker"))
     #expect(try await second.value == 42)
-    #expect(board.graph.count == 1)
+    #expect(board.graph.isEmpty)
   }
 
   @Test func cancellationWaitsForCleanupAndLeavesTheReplacementAlone() async throws {
@@ -96,8 +96,7 @@ struct TaskHandleTests {
     #expect(try await replacement.value == "fresh")
     await release.open()
     await #expect(throws: CancellationError.self) { try await task.value }
-    #expect(board.graph.count == 1)
-    #expect(board.graph.nodes.first?.status.isCompleted == true)
+    #expect(board.graph.isEmpty)
   }
 
   @Test func pauseAndResumePreserveTheHandle() async throws {
@@ -117,6 +116,39 @@ struct TaskHandleTests {
     #expect(board.graph.nodes.first?.status == .pending)
     board.start()
     #expect(try await handle.value == 2)
+  }
+
+  @Test func stoppingMixedWorkPreservesOnlyTheOutstandingReplies() async throws {
+    let board = TaskBoard()
+    let started = Gate()
+    let attempts = Attempts()
+    let inserted = try await board.insert(key: "work") {
+      if await attempts.begin() == 1 {
+        await started.open()
+        try await Task.sleep(for: .seconds(60))
+      }
+    }
+    let submitted = Gate()
+    let job = board.task(key: "work") {
+      await submitted.open()
+      try await Task.sleep(for: .seconds(60))
+    }
+    await started.wait()
+    await submitted.wait()
+    await board.stop()
+    #expect(board.graph.count(matching: .pending) == 2)
+    #expect(!job.isCancelled)
+
+    job.cancel()
+    await #expect(throws: CancellationError.self) { try await job.value }
+    #expect(board.isRunning(key: "work"))
+    #expect(board.graph.nodes.map(\.id) == [inserted])
+
+    board.start()
+    await board.waitForAll()
+    #expect(await attempts.count == 2)
+    #expect(!board.isRunning(key: "work"))
+    #expect(board.graph.isEmpty)
   }
 
   @Test func manualCompletionRequiresAVoidResult() async throws {
