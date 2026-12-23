@@ -43,7 +43,7 @@ Use Swift 6.0 or later. The library targets macOS 13, iOS 16, tvOS 16, watchOS 1
 
 ```swift
 // Package dependencies
-.package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "1.0.0")
+.package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "1.1.0")
 ```
 
 Add the products to your target's dependencies.

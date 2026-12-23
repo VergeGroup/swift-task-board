@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (2026-12-23)
 
 - **`isRunning(key:)`** answers synchronously and includes closures that have yet to reach the graph.
 - **`cancel(key:)` and `cancelAll()`** signal closures on an in-memory board before returning.
