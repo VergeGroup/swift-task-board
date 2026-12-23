@@ -1,3 +1,4 @@
+import Foundation
 import TaskBoard
 import TaskGraph
 import Testing
@@ -62,6 +63,52 @@ struct SubmissionStateTests {
     await #expect(throws: CancellationError.self) { try await job.value }
     await board.waitForAll()
     #expect(board.count() == 0)
+  }
+
+  @Test(arguments: [false, true])
+  func aCancellationHandlerCanSubmitAReplacement(cancelsAll: Bool) async throws {
+    let board = TaskBoard()
+    let started = Gate()
+    let job = board.task(key: "send") {
+      try await withTaskCancellationHandler {
+        await started.open()
+        try await Task.sleep(for: .seconds(60))
+      } onCancel: {
+        // No runner provides a String, so the replacement stays pending.
+        board.task(key: "send", dependencies: String.self) { _ in }
+      }
+    }
+    await started.wait()
+    try await (cancelsAll ? board.cancelAll() : board.cancel(key: "send")).value
+    await #expect(throws: CancellationError.self) { try await job.value }
+    #expect(board.count(query: .key("send")) == 1)
+    #expect(board.isRunning(key: "send"))
+    try await board.cancelAll().value
+  }
+
+  @Test func cancellingAQueuedSubmissionKeepsTheEffectsOfItsMode() async throws {
+    let board = TaskBoard(runners: [])
+    let old = board.task(key: "old") { Issue.record("Replaced operation ran") }
+    // Hold the trampoline until both commands are queued behind it.
+    let gate = DispatchSemaphore(value: 0)
+    let blocker = board.task(key: "block", mode: .init { submission in
+      gate.wait()
+      submission.enqueue()
+    }) {}
+    let new = board.task(key: "new", mode: .cancelExisting(query: .key("old"))) {
+      Issue.record("Cancelled operation ran")
+    }
+    let cancellation = board.cancel(key: "new")
+    #expect(new.isCancelled)
+    #expect(!board.isRunning(key: "new"))
+    gate.signal()
+    try await cancellation.value
+    #expect(board.count(query: .key("old")) == 0)
+    #expect(board.count(query: .key("new")) == 0)
+    board.register(.init(id: "late"))
+    try await blocker.value
+    await #expect(throws: CancellationError.self) { try await old.value }
+    await #expect(throws: CancellationError.self) { try await new.value }
   }
 
   @Test func aRejectedSubmissionLeavesTheOriginalRunning() async throws {

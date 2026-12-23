@@ -30,10 +30,19 @@ public final class TaskBoard: Sendable {
     var handles: [TaskNodeID: TaskHandle] = [:]
     /// Closures accepted by the trampoline that have yet to reach the graph.
     var submissions: [TaskNodeID: (key: String, handle: TaskHandle)] = [:]
+    /// Submissions cancelled by a later command in the queue. Each must still be
+    /// admitted at its own position so its mode can act on earlier work.
+    var cancelledSubmissions: Set<TaskNodeID> = []
     var drains: [RunnerID: Task<Void, Never>] = [:]
     var scheduleRequested = false
     var closed = false
     var finalized = false
+
+    /// Whether a closure's result has been given up, even if its command is still queued.
+    func isCancelled(_ id: TaskNodeID) -> Bool {
+      cancelledSubmissions.contains(id) || handles[id]?.isCancelled() == true
+        || submissions[id]?.handle.isCancelled() == true
+    }
 
     /// Recheck these conditions when a queued schedule request reaches the front.
     var canSchedule: Bool {
@@ -133,15 +142,9 @@ public final class TaskBoard: Sendable {
   /// it does not wait for a commit to include a submission or to exclude a cancelled
   /// handle. A closure stops counting before its handle returns the result.
   public func isRunning(key: String) -> Bool {
-    let (submissions, handles, board) = state.withLock { ($0.submissions, $0.handles, $0.board) }
-    if submissions.values.contains(where: { $0.key == key && !$0.handle.isCancelled() }) {
-      return true
-    }
-    return board.active(.key(key)).contains { id in
-      // A committed node can briefly precede its handle's move out of submissions.
-      let handle = handles[id] ?? submissions[id]?.handle
-      return handle?.isCancelled() != true
-    }
+    let state = state.withLock { $0 }
+    return state.submissions.contains { $0.value.key == key && !state.isCancelled($0.key) }
+      || state.board.active(.key(key)).contains { !state.isCancelled($0) }
   }
 
   /// Yields the current graph immediately and coalesces changes for slow readers.
@@ -286,6 +289,7 @@ public final class TaskBoard: Sendable {
         let resources = (state.registrations, state.handles)
         state.registrations = []
         state.handles = [:]
+        state.cancelledSubmissions = []
         return resources
       }
       withExtendedLifetime(registrations) {
