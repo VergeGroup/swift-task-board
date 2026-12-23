@@ -105,9 +105,12 @@ extension TaskBoard {
     let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
       try await operation(value)
     }
+    state.withLock { $0.submissions[id] = (key, handle) }
     // Reserve the position here. Starting a separate task to submit would let
     // consecutive calls with the same key enter the queue out of order.
     trampoline.enqueue { [self] in
+      // The graph takes over before the entry goes away, so isRunning sees no gap.
+      defer { withExtendedLifetime(state.withLock { $0.submissions.removeValue(forKey: id) }) {} }
       do {
         guard !handle.isCancelled() else { throw CancellationError() }
         try await admit(id, key, mode, priority, assignee, .transient(work))
@@ -175,7 +178,10 @@ extension TaskBoard {
 
   /// Queues a cancellation request. Await its value to check the storage write.
   @discardableResult
-  public func cancelAll() -> Task<Void, Error> { cancel(query: .all) }
+  public func cancelAll() -> Task<Void, Error> {
+    cancelHandles { _ in true }
+    return cancel(query: .all)
+  }
 
   /// Cancels the registrations matching the query at this position in the queue.
   /// A running worker may continue cleanup after the request has committed.
@@ -197,9 +203,36 @@ extension TaskBoard {
     return Task { _ = try await reply.wait() }
   }
 
-  /// Queues cancellation of pending and running operations with this key.
+  /// Cancels pending and running operations with this key.
+  ///
+  /// An in-memory board cancels closures submitted with `task` before this returns.
   @discardableResult
-  public func cancel(key: String) -> Task<Void, Error> { cancel(query: .key(key)) }
+  public func cancel(key: String) -> Task<Void, Error> {
+    cancelHandles { $0 == key }
+    return cancel(query: .key(key))
+  }
+
+  /// Signals closures without waiting for the queue. Only an in-memory board can
+  /// do this, because a rejected storage write must leave its operations intact.
+  private func cancelHandles(where matches: (String) -> Bool) {
+    guard storage == nil else { return }
+    let (submissions, handles, workers, graph, closed) = state.withLock {
+      ($0.submissions, $0.handles, $0.workers, $0.board.graph, $0.closed)
+    }
+    guard !closed else { return }
+    for submission in submissions.values where matches(submission.key) {
+      submission.handle.cancel()
+    }
+    for (id, handle) in handles {
+      guard let node = graph[id], matches(node.key) else { continue }
+      switch node.status {
+      case .pending, .running: break
+      case .completed, .failed: continue
+      }
+      handle.cancel()
+      workers[id]?.cancel()
+    }
+  }
 
   /// Queues cancellation of one registration.
   @discardableResult

@@ -72,9 +72,13 @@ Choose the result that the caller needs.
 
 The board accepts commands synchronously and processes them in order with a single asynchronous trampoline. A suspended save leaves the last committed graph available to readers. Each command evaluates its mode against the previous committed result. A failed replacement leaves the original task intact. The runners execute eligible work concurrently.
 
-Read `board.graph[id]` or `board.count(query: .key("preview"))` synchronously. A newly queued command may still be awaiting commitment. Observe changes with `for await graph in board.graphs()`. Each stream starts with the current graph and coalesces updates. Completed and failed nodes remain in the graph. A count includes only active registrations.
+Read `board.graph[id]` or `board.count(query: .key("preview"))` synchronously. A newly queued command may still be awaiting commitment. For synchronous admission, such as disabling a button, use `board.isRunning(key: "preview")`. It includes closures that `task` has just accepted and excludes cancelled handles. Observe changes with `for await graph in board.graphs()`. Each stream starts with the current graph and coalesces updates. Completed and failed nodes remain in the graph. A count includes only active registrations.
 
 Call `job.cancel()` to target that submission, even when other jobs share its key. The job waits for cooperative cleanup before reporting cancellation. A failed job keeps its error after a graph retry. Only the handle carries the typed result. Use `await board.waitForAll()` to wait for the work accepted through this point in the queue, including cancellation cleanup. Later submissions do not extend the wait.
+
+On an in-memory board, `cancel(key:)` and `cancelAll()` signal closures submitted with `task` before they return. A board with storage waits for its write first.
+
+By default the graph keeps finished tasks. A failed closure also keeps its captures so you can retry it, which retains an owner that holds the board. Use `TaskBoard(retention: .unfinished)` for a long-lived board that only needs handles. It removes tasks once they complete or fail. Handles still deliver results and errors.
 
 | Mode | Behavior at submission |
 | --- | --- |
