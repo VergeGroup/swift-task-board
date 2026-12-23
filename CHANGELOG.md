@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 (2026-12-23)
 
-- **Breaking change** — `TaskBoard` keeps only unfinished work. Success and failure remove the node and checkpoint. Replace `TaskBoard.retry(_:)` with retry logic inside the operation. The returned Swift task still delivers the original value or error.
+- **Breaking change** — `TaskBoard` keeps only unfinished work. Success and failure remove the node and checkpoint. Remove the `retention:` argument and replace `TaskBoard.retry(_:)` with retry logic inside the operation. The returned Swift task still delivers the original value or error.
 - **Breaking change** — All `TaskBoard` edges wait for termination. Use `try await` inside one operation for steps that require success. `TaskGraph` and `GraphBoard` keep their history and retry APIs.
 - Opening a version 1 snapshot removes terminal history. Successors previously blocked by failed work can now run. Review stored plans before upgrading.
 

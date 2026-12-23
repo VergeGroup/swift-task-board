@@ -52,13 +52,13 @@ For the full editor, try [TaskGraphBoard](Examples/TaskGraphBoard). Open the exa
 
 ## Installation
 
-This README describes the development branch. The package declaration below selects a 1.x release. For the behavior in 1.1.0, see the [1.1.0 README](https://github.com/VergeGroup/swift-task-board/blob/1.1.0/README.md).
+**Upgrading from 1.x?** Review the [2.0.0 changes](CHANGELOG.md#200-2026-12-23) before opening a saved board. Tasks previously blocked by a failed predecessor can now run.
 
 Use Swift 6.0 or later. The library targets macOS 13, iOS 16, tvOS 16, watchOS 10 and visionOS 1 or later. The macOS example requires macOS 14. The package has no external dependencies.
 
 ```swift
 // Package dependencies
-.package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "1.1.0")
+.package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "2.0.0")
 ```
 
 Add the products to your target's dependencies.
