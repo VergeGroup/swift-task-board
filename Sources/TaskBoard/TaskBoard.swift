@@ -3,8 +3,10 @@ import TaskGraph
 
 /// Owns unfinished work, its workers and an optional durable store.
 ///
-/// Returning or throwing removes the task. Handle recoverable errors inside
-/// the operation. Stopping the board preserves interrupted work for restart.
+/// Edges control when work can start. Returning or throwing removes the task
+/// and releases its successors. Use Swift concurrency inside one operation
+/// when a later step needs a value or requires an earlier step to succeed.
+/// Stopping the board preserves interrupted work for restart.
 ///
 /// Reads return the latest committed graph. Submissions enter a FIFO trampoline
 /// synchronously. Only that trampoline writes the graph, even across a suspended
@@ -57,6 +59,7 @@ public final class TaskBoard: Sendable {
   }
 
   /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
+  /// Completed and failed nodes both satisfy their outgoing edges and leave the plan.
   public init(
     graph: Graph, schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]
   ) throws {

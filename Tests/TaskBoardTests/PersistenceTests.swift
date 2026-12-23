@@ -79,24 +79,26 @@ struct PersistenceTests {
   }
 
   /// Simulates the version 1 wire format while using public APIs for the board.
-  @Test func openingLegacyHistoryPrunesFailedBranchesBeforeDecodingWork() async throws {
+  @Test func openingLegacyHistoryReleasesSuccessorsOfBothTerminalStates() async throws {
     let schema = TaskSchema { Publish.self }
     var plan = TaskBoard.Graph()
     let work = ExecutableTask.persistent(AnyPersistentTask(Publish()))
     let done = try plan.insert(key: "done", work: work, dependsOn: [])
     let failed = try plan.insert(key: "failed", work: work, dependsOn: [])
-    let blocked = try plan.insert(key: "blocked", work: work, dependsOn: [failed])
-    try plan.insert(key: "descendant", work: work, dependsOn: [blocked])
+    let successor = try plan.insert(key: "successor", work: work, dependsOn: [failed])
+    let descendant = try plan.insert(key: "descendant", work: work, dependsOn: [successor])
     let ready = try plan.insert(key: "ready", work: work, dependsOn: [done])
     let source = try TaskBoard(graph: plan, schema: schema)
     let cleanup = try await source.insert(
-      key: "cleanup", mode: .waitForExisting(query: .key("blocked")), task: Publish())
+      key: "cleanup", mode: .waitForExisting(query: .key("successor")), task: Publish())
 
     // Older writers stored terminal nodes and their original payloads.
     let data = try JSONEncoder().encode(source.snapshot())
     var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     var tasks = try #require(json["tasks"] as? [[String: Any]])
     for index in tasks.indices {
+      // Older boards used false for explicit edges and true for submission waits.
+      tasks[index]["waitsForTermination"] = (tasks[index]["key"] as? String) == "cleanup"
       let status: TaskStatus
       switch tasks[index]["key"] as? String {
       case "done": status = .completed(by: "old")
@@ -115,18 +117,22 @@ struct PersistenceTests {
     try await store.save(legacy)
     let board = try await TaskBoard.open(
       schema: schema, storage: store, schemaMismatchPolicy: .preconditionFailure, runners: [])
-    #expect(board.graph.readyIDs == [ready, cleanup])
-    #expect(board.graph.count == 2)
+    #expect(board.graph.readyIDs == [ready, successor])
+    #expect(board.graph.count == 4)
+    #expect(board.graph[descendant]?.dependencies == [successor])
+    #expect(board.graph[cleanup]?.dependencies == [successor])
     #expect(try await store.load() == board.snapshot())
-    #expect(try board.snapshot().tasks.allSatisfy { $0.status == .pending && $0.dependencies.isEmpty })
+    #expect(try board.snapshot().tasks.allSatisfy(\.waitsForTermination))
+    try await board.complete(successor, by: "editor")
+    #expect(board.graph.readyIDs == [ready, descendant, cleanup])
   }
 
-  @Test func importingAnExistingGraphKeepsOnlyRunnableBranches() throws {
+  @Test func importingAGraphReleasesTerminalEdgesAndResumesInterruptedWork() throws {
     var plan = TaskBoard.Graph()
     let work = ExecutableTask.transient(AnyTransientTask {})
     let done = try plan.insert(key: "done", work: work, dependsOn: [])
     let failed = try plan.insert(key: "failed", work: work, dependsOn: [])
-    try plan.insert(key: "blocked", work: work, dependsOn: [failed])
+    let successor = try plan.insert(key: "successor", work: work, dependsOn: [failed])
     let interrupted = try plan.insert(key: "resume", work: work, dependsOn: [done])
     let doneClaim = try plan.claim(done, by: "old")
     try plan.finish(doneClaim)
@@ -135,8 +141,8 @@ struct PersistenceTests {
     _ = try plan.claim(interrupted, by: "old")
 
     let board = try TaskBoard(graph: plan)
-    #expect(board.graph.nodes.map(\.id) == [interrupted])
-    #expect(board.graph.readyIDs == [interrupted])
+    #expect(board.graph.nodes.map(\.id) == [successor, interrupted])
+    #expect(board.graph.readyIDs == [successor, interrupted])
     #expect(plan.count == 4)
   }
 

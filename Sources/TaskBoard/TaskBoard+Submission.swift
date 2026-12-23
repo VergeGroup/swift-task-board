@@ -165,7 +165,6 @@ extension TaskBoard {
     try next.graph.insert(
       id: id, key: key, work: work, dependencies: submission.dependencies, assignee: assignee)
     next.priorities[id] = priority
-    if !submission.dependencies.isEmpty { next.waitsForTermination.insert(id) }
     try await commit(next)
     notifyCancellation(submission.cancellations)
   }

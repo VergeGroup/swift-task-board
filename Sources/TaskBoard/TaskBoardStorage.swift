@@ -15,6 +15,8 @@ public struct TaskBoardSnapshot: Codable, Sendable, Equatable {
     public let key: String
     public let task: EncodedTask
     public let dependencies: Set<TaskNodeID>
+    /// Version 1 readers require this field. All new edges wait for termination.
+    /// Restoration also treats legacy false values as ordering constraints.
     public let waitsForTermination: Bool
     public let assignee: RunnerID?
     public let status: TaskStatus
@@ -66,26 +68,19 @@ public struct TaskBoardStorage: Sendable {
 /// Carries incoming edges through omitted vertices in a single topological pass.
 private struct Projection {
   private var skipped: [TaskNodeID: Set<TaskNodeID>] = [:]
-  private var failed: Set<TaskNodeID> = []
 
-  /// Older snapshots and standalone plans can contain history. A completed
-  /// edge is satisfied. A failed edge rules out successors that require success.
+  /// Either terminal state satisfies the ordering edge. A suspended attempt
+  /// still occupies its place in the plan and resumes as pending.
   mutating func unfinished(
-    _ id: TaskNodeID, status: TaskStatus, dependencies: Set<TaskNodeID>, waitsForTermination: Bool
+    _ id: TaskNodeID, status: TaskStatus, dependencies: Set<TaskNodeID>
   ) -> Set<TaskNodeID>? {
     switch status {
-    case .completed:
-      break
-    case .failed:
-      failed.insert(id)
+    case .completed, .failed:
+      omit(id, inheriting: [])
+      return nil
     case .pending, .running:
-      if waitsForTermination || failed.isDisjoint(with: dependencies) {
-        return resolve(dependencies)
-      }
-      failed.insert(id)
+      return resolve(dependencies)
     }
-    omit(id, inheriting: [])
-    return nil
   }
 
   func resolve(_ dependencies: Set<TaskNodeID>) -> Set<TaskNodeID> {
@@ -106,7 +101,6 @@ private struct Projection {
 struct BoardState: Sendable {
   var graph = TaskBoard.Graph()
   var priorities: [TaskNodeID: TaskPriority] = [:]
-  var waitsForTermination: Set<TaskNodeID> = []
   var cancelling: Set<TaskNodeID> = []
 
   func snapshot() throws -> TaskBoardSnapshot {
@@ -120,7 +114,7 @@ struct BoardState: Sendable {
       }
       tasks.append(.init(
         id: node.id, key: node.key, task: try task.encode(), dependencies: dependencies,
-        waitsForTermination: waitsForTermination.contains(node.id),
+        waitsForTermination: true,
         assignee: node.assignee, status: .pending,
         priority: priorities[node.id, default: .medium].rawValue
       ))
@@ -135,7 +129,7 @@ struct BoardState: Sendable {
     var projection = Projection()
     for node in plan.nodes {
       guard let dependencies = projection.unfinished(
-        node.id, status: node.status, dependencies: node.dependencies, waitsForTermination: false
+        node.id, status: node.status, dependencies: node.dependencies
       ) else { continue }
       try schema.validate(node.work)
       try graph.insert(
@@ -161,8 +155,7 @@ struct BoardState: Sendable {
     var projection = Projection()
     for item in snapshot.tasks {
       guard let dependencies = projection.unfinished(
-        item.id, status: item.status, dependencies: item.dependencies,
-        waitsForTermination: item.waitsForTermination
+        item.id, status: item.status, dependencies: item.dependencies
       ) else { continue }
       let task: ExecutableTask
       do {
@@ -183,7 +176,6 @@ struct BoardState: Sendable {
         id: item.id, key: item.key, work: task, dependencies: dependencies,
         assignee: item.assignee)
       priorities[item.id] = TaskPriority(rawValue: item.priority)
-      if item.waitsForTermination { waitsForTermination.insert(item.id) }
     }
   }
 }

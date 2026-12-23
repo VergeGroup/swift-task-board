@@ -1,6 +1,6 @@
 # Swift Task Board
 
-Submit Swift tasks by key, control overlapping work and resume from saved checkpoints. TaskBoard owns the workers. Keep structured concurrency inside each operation. For work that spans lifetimes, model prerequisites in a graph.
+Submit Swift tasks by key, control overlapping work and resume from saved checkpoints. TaskBoard owns the workers. Keep structured concurrency inside each operation. For work that spans lifetimes, use graph edges to schedule when each task can start.
 
 [![CI](https://github.com/VergeGroup/swift-task-board/actions/workflows/ci.yml/badge.svg)](https://github.com/VergeGroup/swift-task-board/actions/workflows/ci.yml)
 
@@ -93,7 +93,19 @@ The last three modes match the same string key by default. Supply a query to sel
 
 Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")` to finish a ready task manually. A closure that returns a non-Void value must run to supply its result. Both people and automated runners use `RunnerID` from `TaskGraph`. The default runner accepts unreserved work with no runtime dependencies. Start with `TaskBoard(runners: [])` to control every assignment yourself.
 
-Build a `TaskBoard.Graph` with `.persistent(AnyPersistentTask(value))` and `.transient(AnyTransientTask { ... })` when you need success dependencies. Pass it to `try TaskBoard(graph: plan, schema: schema)`, then call `board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
+### Order work across tasks
+
+Each edge in a `TaskBoard.Graph` means “wait until this task ends.” A successor can run after its predecessors succeed, fail or finish cancellation cleanup. A stopped attempt stays pending and keeps its place. Pass a plan to `try TaskBoard(graph: plan, schema: schema)`, then call `board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
+
+When publishing requires a successful upload, express that dependency inside one operation. Swift propagates the error to the caller and skips publication if the upload throws.
+
+```swift
+let job = board.task(key: "article") {
+  let url = try await uploadImage()
+  try await publishArticle(imageURL: url)
+}
+try await job.value
+```
 
 ## Provide dependencies with a TaskRunner
 
@@ -188,13 +200,13 @@ Open once per destination. On a new request, call `try await board.insert(key: "
 - Register every persistent type before inserting it. Keep its ID stable and unique. The default decoder requires an exact version match. Provide `TaskSchema(Export.self) { encoded in ... }` for custom migrations.
 - Supply the mismatch policy explicitly. The board validates the full graph structure and decodes the remaining work before scheduling. `.discard` reports incompatible tasks to the optional callback and forwards their prerequisites to successors. `.preconditionFailure` traps on mismatch. Invalid graph structure and file read errors throw.
 - Closures, `TransientTask` values and explicit opt-outs such as `AnyTransientTask(Export())` stay in memory. The last form supports in-memory checkpoints. Omitted tasks pass their prerequisites to durable successors. Only use durable work for a prerequisite that must survive a restart.
-- `try board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. When opening older snapshots, the board removes completed and failed records before decoding their payloads. It saves the reduced snapshot before starting workers if any records were dropped. Use `TaskBoardStorage(load:save:)` for custom storage. Use a single board per destination. Storage callbacks may read committed state or enqueue work. Awaiting another command on the same board from a storage callback would deadlock its trampoline.
+- `try board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. When opening older snapshots, the board removes completed and failed records before decoding their payloads. **Migration from 1.0.0** — successors previously blocked by a failure can now run. Review those plans before opening storage and move any success-dependent steps into a single operation. It saves the reduced snapshot before starting workers if any records were dropped. Use `TaskBoardStorage(load:save:)` for custom storage. Use a single board per destination. Storage callbacks may read committed state or enqueue work. Awaiting another command on the same board from a storage callback would deadlock its trampoline.
 - The board saves durable submissions before launching work. A failed submission write leaves existing operations intact. If saving a worker’s final update fails, the board keeps the updated graph in memory and pauses scheduling. The previous snapshot on disk can replay that work after a crash. Inspect `board.storageError` and retry with `try await board.flush()`.
 - Reserved work, missing runners and storage errors may delay `waitForAll()` indefinitely. Call `await board.stop()` to interrupt workers cooperatively. Unfinished handles remain live across `board.start()`. Call `try await board.shutdown()` before transferring storage ownership. Shutdown cancels outstanding handles and saves unfinished durable work for restoration.
 
 ### Migrating from ConcurrencyTaskManager
 
-Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Review cancellation and failure handling first. On `TaskBoard`, a thrown error removes the branch that depends on that success. Independent work continues. A `.waitForExisting` task can proceed after either success or failure.
+Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Both explicit edges and `.waitForExisting` wait for termination on `TaskBoard`.
 
 ## Run a worker and finish a review
 

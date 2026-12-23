@@ -113,24 +113,74 @@ struct ExecutionTests {
     #expect(await trace.events == ["active", "replacement", "after"])
   }
 
-  @Test func failureDropsOnlySuccessDependentsAndReleasesTerminationWaits() async throws {
-    var graph = TaskBoard.Graph()
-    let draft = try graph.insert(
-      key: "draft", work: .transient(AnyTransientTask { throw Failure.offline }), dependsOn: [])
-    let review = try graph.insert(
-      key: "review", work: .transient(AnyTransientTask {}), dependsOn: [], assignee: "editor")
-    let publish = try graph.insert(
-      key: "publish", work: .transient(AnyTransientTask { Issue.record("Published") }),
-      dependsOn: [draft, review])
-    try graph.insert(
-      key: "notify", work: .transient(AnyTransientTask { Issue.record("Notified") }),
-      dependsOn: [publish, draft])
-    let board = try TaskBoard(graph: graph)
-    let cleanup = board.task(key: "cleanup", mode: .waitForExisting(query: .key("publish"))) { 42 }
+  @Test func aFailedPredecessorReleasesOnlyItsOwnEdge() async throws {
+    let trace = Trace()
+    var plan = TaskBoard.Graph()
+    let first = try plan.insert(
+      key: "first", work: .transient(AnyTransientTask { throw Failure.offline }), dependsOn: [])
+    let gate = try plan.insert(
+      key: "gate", work: .transient(AnyTransientTask {}), dependsOn: [], assignee: "editor")
+    let join = try plan.insert(
+      key: "join", work: .transient(AnyTransientTask { await trace.record("join") }),
+      dependsOn: [first, gate])
+    let last = try plan.insert(
+      key: "last", work: .transient(AnyTransientTask { await trace.record("last") }),
+      dependsOn: [first, join])
+    let board = try TaskBoard(graph: plan)
+    let waiter = board.task(key: "waiter", mode: .waitForExisting(query: .key("first"))) { 42 }
     board.start()
-    #expect(try await cleanup.value == 42)
-    #expect(board.graph.nodes.map(\.id) == [review])
-    try await board.complete(review, by: "editor")
+    #expect(try await waiter.value == 42)
+    #expect(board.graph[first] == nil)
+    #expect(board.graph[join]?.dependencies == [gate])
+    #expect(board.graph[last]?.dependencies == [join])
+    #expect(await trace.events.isEmpty)
+
+    try await board.complete(gate, by: "editor")
+    await board.waitForAll()
+    #expect(await trace.events == ["join", "last"])
+    #expect(board.graph.isEmpty)
+  }
+
+  @Test(arguments: [false, true])
+  func onlyTerminalCancellationReleasesTheNextStep(stopBoard: Bool) async throws {
+    let started = Gate()
+    let cleaning = Gate()
+    let release = Gate()
+    let trace = Trace()
+    var plan = TaskBoard.Graph()
+    let first = try plan.insert(key: "first", work: .transient(AnyTransientTask {
+      await started.open()
+      do {
+        try await Task.sleep(for: .seconds(60))
+      } catch {
+        await cleaning.open()
+        await release.wait()
+        throw error
+      }
+    }), dependsOn: [])
+    let next = try plan.insert(
+      key: "next", work: .transient(AnyTransientTask { await trace.record("next") }),
+      dependsOn: [first])
+    let board = try TaskBoard(graph: plan)
+    board.start()
+    await started.wait()
+    let interrupt = Task {
+      if stopBoard { await board.stop() }
+      else { try await board.cancel(first).value }
+    }
+    await cleaning.wait()
+    #expect(board.graph[next]?.dependencies == [first])
+    #expect(await trace.events.isEmpty)
+    await release.open()
+    try await interrupt.value
+    if stopBoard {
+      #expect(board.graph[first]?.status == .pending)
+      #expect(board.graph[next]?.dependencies == [first])
+      try await board.complete(first, by: "editor")
+      board.start()
+    }
+    await board.waitForAll()
+    #expect(await trace.events == ["next"])
     #expect(board.graph.isEmpty)
   }
 

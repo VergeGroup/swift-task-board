@@ -161,9 +161,9 @@ extension TaskBoard {
           guard let self else { throw CancellationError() }
           try await self.checkpoint(claim, updated)
         }
-        outcome = .success(result)
+        outcome = .finished(.success(result))
       } catch {
-        outcome = Task.isCancelled ? .interrupted : .failure(error)
+        outcome = Task.isCancelled ? .interrupted : .finished(.failure(error))
       }
       await self?.resolve(claim, outcome)
     }
@@ -171,9 +171,8 @@ extension TaskBoard {
 
   /// Deliver the original result to the caller. Only interruption preserves work.
   private enum Outcome: Sendable {
-    case success(any Sendable)
+    case finished(Result<any Sendable, Error>)
     case interrupted
-    case failure(any Error)
   }
 
   private func checkpoint(_ claim: TaskClaim, _ updated: ExecutableTask) async throws {
@@ -189,27 +188,19 @@ extension TaskBoard {
     do {
       try await trampoline.perform { [self] in
         let id = claim.taskID
-        var next = state.withLock { $0.board }
-        let result: Result<any Sendable, Error>?
-        let cancelled = state.withLock { $0.runtimes[id]?.isCancelled == true }
-        if next.cancelling.contains(id) || cancelled {
+        let (board, cancelled) = state.withLock { state in
+          (state.board, state.board.cancelling.contains(id) || state.runtimes[id]?.isCancelled == true)
+        }
+        var next = board
+        let resolution: Outcome = cancelled ? .finished(.failure(CancellationError())) : outcome
+        switch resolution {
+        case .finished:
           try next.finish(claim)
-          result = .failure(CancellationError())
-        } else {
-          switch outcome {
-          case .success(let value):
-            try next.finish(claim)
-            result = .success(value)
-          case .interrupted:
-            try next.graph.release(claim)
-            result = nil
-          case .failure(let error):
-            try next.fail(claim)
-            result = .failure(error)
-          }
+        case .interrupted:
+          try next.graph.release(claim)
         }
         try await commit(next, finishing: id)
-        if let result { finishHandle(id, result) }
+        if case .finished(let result) = resolution { finishHandle(id, result) }
       }
     } catch {
       preconditionFailure("Lost worker claim: \(error)")

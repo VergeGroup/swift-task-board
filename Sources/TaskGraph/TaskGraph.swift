@@ -503,9 +503,4 @@ extension TaskGraph {
       assignee: assignee, status: status, completedDependencyCount: completed
     ))
   }
-
-  /// Direct outgoing edges used to resolve termination waits independently of success.
-  package func dependents(of id: TaskNodeID) -> Set<TaskNodeID> {
-    successors[id] ?? []
-  }
 }

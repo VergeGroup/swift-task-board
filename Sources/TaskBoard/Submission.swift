@@ -113,26 +113,11 @@ extension BoardState {
     try graph.cancel(id)
     cancelling.remove(id)
     priorities.removeValue(forKey: id)
-    waitsForTermination.remove(id)
   }
 
   /// Release the claim and remove its node in the same unpublished edit.
   mutating func finish(_ claim: TaskClaim) throws {
     try graph.release(claim)
     try remove(claim.taskID)
-  }
-
-  /// Explicit plan edges require success. Discard only that branch, stopping
-  /// at submission waits, which are satisfied by any terminal outcome.
-  mutating func fail(_ claim: TaskClaim) throws {
-    var blocked = graph.dependents(of: claim.taskID)
-    try finish(claim)
-    while let id = blocked.popFirst() {
-      guard !waitsForTermination.contains(id) else { continue }
-      blocked.formUnion(graph.dependents(of: id))
-      // A discarded join must not pass unrelated prerequisites to its waiters.
-      try graph.setDependencies([], for: id)
-      try remove(id)
-    }
   }
 }
