@@ -89,8 +89,18 @@ extension TaskBoard {
 }
 
 extension BoardState {
+  private static let unfinished = TaskBoard.Query.anyOf(.pending, .running)
+
+  /// A committed task can finish before its handle receives the final reply.
+  func activeKey(for id: TaskNodeID) -> String? {
+    guard !cancelling.contains(id), let node = graph[id], Self.unfinished.matches(node) else {
+      return nil
+    }
+    return node.key
+  }
+
   func active(_ query: TaskBoard.Query) -> Set<TaskNodeID> {
-    graph.ids(matching: .allOf(.anyOf(.pending, .running), query)).subtracting(cancelling)
+    graph.ids(matching: .allOf(Self.unfinished, query)).subtracting(cancelling)
   }
 
   /// Retain running claims through cancellation cleanup. A replacement never

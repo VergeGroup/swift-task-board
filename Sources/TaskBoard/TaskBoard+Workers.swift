@@ -61,8 +61,8 @@ extension TaskBoard {
         return (nil, nil)
       }
       let registration = state.registrations.remove(at: index)
-      let current = state.workers.compactMap { taskID, worker -> Task<Void, Never>? in
-        guard case .running(let claim) = state.board.graph[taskID]?.status,
+      let current = state.runtimes.compactMap { taskID, runtime -> Task<Void, Never>? in
+        guard let worker = runtime.worker, case .running(let claim) = state.board.graph[taskID]?.status,
           claim.runnerID == id else { return nil }
         return worker
       }
@@ -95,15 +95,15 @@ extension TaskBoard {
   }
 
   private func schedule() {
-    let (graph, registrations, running) = state.withLock { state in
+    let (graph, registrations, runtimes) = state.withLock { state in
       state.scheduleRequested = false
-      return (state.board.graph, state.canSchedule ? state.registrations : [], state.workers.keys)
+      return (state.board.graph, state.canSchedule ? state.registrations : [], state.runtimes)
     }
     guard !registrations.isEmpty else { return }
 
     var types: [ObjectIdentifier: Int] = [:]
     var counts: [RunnerID: Int] = [:]
-    for id in running {
+    for (id, runtime) in runtimes where runtime.worker != nil {
       guard let node = graph[id], case .running(let claim) = node.status else { continue }
       types[node.work.type, default: 0] += 1
       counts[claim.runnerID, default: 0] += 1
@@ -120,11 +120,13 @@ extension TaskBoard {
         guard let attempt = registration.attempt(for: node, running: counts[runnerID, default: 0])
         else { continue }
         let started = state.withLock { state in
-          guard state.canSchedule, state.registrations.contains(where: { $0 === registration })
+          guard state.canSchedule, state.runtimes[id]?.isCancelled != true,
+            state.registrations.contains(where: { $0 === registration })
           else { return false }
           do {
             let claim = try state.board.graph.claim(id, by: runnerID)
-            state.workers[id] = makeWorker(attempt, claim: claim, priority: state.board.priorities[id])
+            let worker = makeWorker(attempt, claim: claim, priority: state.board.priorities[id])
+            state.runtimes[id] = .running(worker: worker, handle: state.runtimes[id]?.handle)
             return true
           } catch {
             preconditionFailure("Ready task could not be claimed: \(error)")
@@ -152,7 +154,7 @@ extension TaskBoard {
       let outcome: Outcome
       do {
         // Cross the claim installation boundary before calling user work.
-        let cancelled = self?.state.withLock { $0.isCancelled(claim.taskID) }
+        let cancelled = self?.state.withLock { $0.runtimes[claim.taskID]?.isCancelled ?? false }
         guard cancelled == false else { throw CancellationError() }
         try Task.checkCancellation()
         let result = try await attempt(claim) { [weak self] updated in
@@ -189,7 +191,7 @@ extension TaskBoard {
         let id = claim.taskID
         var next = state.withLock { $0.board }
         let result: Result<any Sendable, Error>?
-        let cancelled = state.withLock { $0.isCancelled(id) }
+        let cancelled = state.withLock { $0.runtimes[id]?.isCancelled == true }
         if next.cancelling.contains(id) || cancelled {
           try next.graph.release(claim)
           try next.remove(id)

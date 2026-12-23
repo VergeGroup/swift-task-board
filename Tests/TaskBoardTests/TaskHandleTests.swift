@@ -119,6 +119,39 @@ struct TaskHandleTests {
     #expect(try await handle.value == 2)
   }
 
+  @Test func stoppingMixedWorkPreservesOnlyTheOutstandingReplies() async throws {
+    let board = TaskBoard(retention: .unfinished)
+    let started = Gate()
+    let attempts = Attempts()
+    let inserted = try await board.insert(key: "work") {
+      if await attempts.begin() == 1 {
+        await started.open()
+        try await Task.sleep(for: .seconds(60))
+      }
+    }
+    let submitted = Gate()
+    let job = board.task(key: "work") {
+      await submitted.open()
+      try await Task.sleep(for: .seconds(60))
+    }
+    await started.wait()
+    await submitted.wait()
+    await board.stop()
+    #expect(board.graph.count(matching: .pending) == 2)
+    #expect(!job.isCancelled)
+
+    job.cancel()
+    await #expect(throws: CancellationError.self) { try await job.value }
+    #expect(board.isRunning(key: "work"))
+    #expect(board.graph.nodes.map(\.id) == [inserted])
+
+    board.start()
+    await board.waitForAll()
+    #expect(await attempts.count == 2)
+    #expect(!board.isRunning(key: "work"))
+    #expect(board.graph.isEmpty)
+  }
+
   @Test func manualCompletionRequiresAVoidResult() async throws {
     let board = TaskBoard(runners: [])
     let manual: Task<Void, Error> = board.task(key: "review", assignee: "editor") {

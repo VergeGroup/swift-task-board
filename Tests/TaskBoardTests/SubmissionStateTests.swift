@@ -86,9 +86,12 @@ struct SubmissionStateTests {
     try await board.cancelAll().value
   }
 
-  @Test func cancellingAQueuedSubmissionKeepsTheEffectsOfItsMode() async throws {
+  /// Board cancellation preserves the earlier mode. It must not reinstate a
+  /// mode that the caller already withdrew by cancelling the handle directly.
+  @Test(arguments: [false, true])
+  func cancellingAQueuedSubmissionKeepsTheEffectsOfItsMode(callerWithdrewFirst: Bool) async throws {
     let board = TaskBoard(runners: [])
-    let old = board.task(key: "old") { Issue.record("Replaced operation ran") }
+    let old = board.task(key: "old") { 42 }
     // Hold the trampoline until both commands are queued behind it.
     let gate = DispatchSemaphore(value: 0)
     let blocker = board.task(key: "block", mode: .init { submission in
@@ -98,16 +101,21 @@ struct SubmissionStateTests {
     let new = board.task(key: "new", mode: .cancelExisting(query: .key("old"))) {
       Issue.record("Cancelled operation ran")
     }
+    if callerWithdrewFirst { new.cancel() }
     let cancellation = board.cancel(key: "new")
     #expect(new.isCancelled)
     #expect(!board.isRunning(key: "new"))
     gate.signal()
     try await cancellation.value
-    #expect(board.count(query: .key("old")) == 0)
+    #expect(board.count(query: .key("old")) == (callerWithdrewFirst ? 1 : 0))
     #expect(board.count(query: .key("new")) == 0)
     board.register(.init(id: "late"))
     try await blocker.value
-    await #expect(throws: CancellationError.self) { try await old.value }
+    if callerWithdrewFirst {
+      #expect(try await old.value == 42)
+    } else {
+      await #expect(throws: CancellationError.self) { try await old.value }
+    }
     await #expect(throws: CancellationError.self) { try await new.value }
   }
 

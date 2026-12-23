@@ -26,23 +26,11 @@ public final class TaskBoard: Sendable {
     var lastSaved = TaskBoardSnapshot(version: 1, tasks: [])
     var storageError: (any Error)?
     var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
-    var workers: [TaskNodeID: Task<Void, Never>] = [:]
-    var handles: [TaskNodeID: TaskHandle] = [:]
-    /// Closures accepted by the trampoline that have yet to reach the graph.
-    var submissions: [TaskNodeID: (key: String, handle: TaskHandle)] = [:]
-    /// Submissions cancelled by a later command in the queue. Each must still be
-    /// admitted at its own position so its mode can act on earlier work.
-    var cancelledSubmissions: Set<TaskNodeID> = []
+    var runtimes: [TaskNodeID: TaskRuntime] = [:]
     var drains: [RunnerID: Task<Void, Never>] = [:]
     var scheduleRequested = false
     var closed = false
     var finalized = false
-
-    /// Whether a closure's result has been given up, even if its command is still queued.
-    func isCancelled(_ id: TaskNodeID) -> Bool {
-      cancelledSubmissions.contains(id) || handles[id]?.isCancelled() == true
-        || submissions[id]?.handle.isCancelled() == true
-    }
 
     /// Recheck these conditions when a queued schedule request reaches the front.
     var canSchedule: Bool {
@@ -122,9 +110,9 @@ public final class TaskBoard: Sendable {
   }
 
   deinit {
-    let (workers, handles, observers) = state.withLock { ($0.workers, $0.handles, $0.observers) }
-    for worker in workers.values { worker.cancel() }
-    for handle in handles.values { handle.invalidate() }
+    let (runtimes, observers) = state.withLock { ($0.runtimes, $0.observers) }
+    for runtime in runtimes.values { runtime.worker?.cancel() }
+    for runtime in runtimes.values { runtime.handle?.invalidate() }
     for observer in observers.values { observer.finish() }
   }
 
@@ -142,9 +130,9 @@ public final class TaskBoard: Sendable {
   /// it does not wait for a commit to include a submission or to exclude a cancelled
   /// handle. A closure stops counting before its handle returns the result.
   public func isRunning(key: String) -> Bool {
-    let state = state.withLock { $0 }
-    return state.submissions.contains { $0.value.key == key && !state.isCancelled($0.key) }
-      || state.board.active(.key(key)).contains { !state.isCancelled($0) }
+    let (runtimes, board) = state.withLock { ($0.runtimes, $0.board) }
+    return runtimes.values.contains { $0.queuedKey == key && !$0.isCancelled }
+      || board.active(.key(key)).contains { runtimes[$0]?.isCancelled != true }
   }
 
   /// Yields the current graph immediately and coalesces changes for slow readers.
@@ -247,7 +235,11 @@ public final class TaskBoard: Sendable {
       let previous = state.board
       state.board = next
       if let storageFailure { state.storageError = storageFailure }
-      if let worker { state.workers.removeValue(forKey: worker) }
+      if let worker {
+        // A stopped closure keeps its handle for the next attempt. Work without
+        // a caller owns no runtime resources between attempts.
+        state.runtimes[worker] = state.runtimes[worker]?.handle.map(TaskRuntime.waiting)
+      }
       return (previous, state.observers)
     }
     withExtendedLifetime(previous) {
@@ -269,10 +261,10 @@ public final class TaskBoard: Sendable {
   public func stop() async {
     let current = state.withLock { state in
       state.enabled = false
-      return state.workers
+      return state.runtimes.values.compactMap(\.worker)
     }
-    for worker in current.values { worker.cancel() }
-    for worker in current.values { await worker.value }
+    for worker in current { worker.cancel() }
+    for worker in current { await worker.value }
   }
 
   /// Closes admission, waits for cleanup and persists the last checkpoint.
@@ -285,15 +277,14 @@ public final class TaskBoard: Sendable {
     for drain in drains.values { await drain.value }
     try await trampoline.perform { [self] in
       guard !state.withLock({ $0.finalized }) else { return }
-      let (registrations, handles) = state.withLock { state in
-        let resources = (state.registrations, state.handles)
+      let (registrations, runtimes) = state.withLock { state in
+        let resources = (state.registrations, state.runtimes)
         state.registrations = []
-        state.handles = [:]
-        state.cancelledSubmissions = []
+        state.runtimes = [:]
         return resources
       }
       withExtendedLifetime(registrations) {
-        for handle in handles.values { handle.invalidate() }
+        for runtime in runtimes.values { runtime.handle?.invalidate() }
       }
       try await persist(state.withLock { $0.board }, force: true)
       clearStorageError()
