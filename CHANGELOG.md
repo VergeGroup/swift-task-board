@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **`isRunning(key:)`** answers synchronously and includes closures that have yet to reach the graph.
+- **`cancel(key:)` and `cancelAll()`** signal closures on an in-memory board before returning.
+- **`TaskBoard(retention: .unfinished)`** removes tasks once they complete or fail. A failed closure no longer retains its captures. The default remains `.all`, which supports `retry`.
+
 ## 1.0.0 (2026-12-22)
 
 The first standalone release of Swift Task Board.

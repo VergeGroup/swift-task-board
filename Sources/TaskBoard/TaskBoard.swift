@@ -11,7 +11,7 @@ public final class TaskBoard: Sendable {
   public typealias Query = Graph.Query
 
   let schema: TaskSchema
-  private let storage: TaskBoardStorage?
+  let storage: TaskBoardStorage?
   let trampoline = AsyncTrampoline()
   let state: TaskLock<State>
 
@@ -28,10 +28,21 @@ public final class TaskBoard: Sendable {
     var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
     var workers: [TaskNodeID: Task<Void, Never>] = [:]
     var handles: [TaskNodeID: TaskHandle] = [:]
+    /// Closures accepted by the trampoline that have yet to reach the graph.
+    var submissions: [TaskNodeID: (key: String, handle: TaskHandle)] = [:]
+    /// Submissions cancelled by a later command in the queue. Each must still be
+    /// admitted at its own position so its mode can act on earlier work.
+    var cancelledSubmissions: Set<TaskNodeID> = []
     var drains: [RunnerID: Task<Void, Never>] = [:]
     var scheduleRequested = false
     var closed = false
     var finalized = false
+
+    /// Whether a closure's result has been given up, even if its command is still queued.
+    func isCancelled(_ id: TaskNodeID) -> Bool {
+      cancelledSubmissions.contains(id) || handles[id]?.isCancelled() == true
+        || submissions[id]?.handle.isCancelled() == true
+    }
 
     /// Recheck these conditions when a queued schedule request reaches the front.
     var canSchedule: Bool {
@@ -44,12 +55,27 @@ public final class TaskBoard: Sendable {
     TaskRunner(id: "board", maxConcurrentTasks: .max)
   }
 
+  /// Which tasks remain in the graph after their last attempt.
+  public enum Retention: Sendable {
+    /// Keep completed tasks for history and failed tasks for a retry. A failed
+    /// closure keeps its captures, including an owner that holds this board.
+    case all
+    /// Remove tasks once they complete or fail and release their closures.
+    /// Handles still deliver results and errors. Failed tasks cannot be retried.
+    case unfinished
+  }
+
   /// Creates an empty in-memory board. Pass an empty runner list for manual execution.
-  public init(schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]) {
+  public init(
+    schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner],
+    retention: Retention = .all
+  ) {
     self.schema = schema
     self.storage = nil
+    var board = BoardState()
+    board.retention = retention
     self.state = TaskLock(State(
-      board: BoardState(), registrations: Registration.initial(runners), enabled: true))
+      board: board, registrations: Registration.initial(runners), enabled: true))
   }
 
   /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
@@ -108,6 +134,17 @@ public final class TaskBoard: Sendable {
   /// Counts committed pending and running tasks, excluding cancellation cleanup.
   public func count(query: Query = .all) -> Int {
     state.withLock { $0.board }.active(query).count
+  }
+
+  /// Whether this key has unfinished work, including closures `task` has just accepted.
+  ///
+  /// Use this for synchronous admission, such as disabling a button. Unlike `count`,
+  /// it does not wait for a commit to include a submission or to exclude a cancelled
+  /// handle. A closure stops counting before its handle returns the result.
+  public func isRunning(key: String) -> Bool {
+    let state = state.withLock { $0 }
+    return state.submissions.contains { $0.value.key == key && !state.isCancelled($0.key) }
+      || state.board.active(.key(key)).contains { !state.isCancelled($0) }
   }
 
   /// Yields the current graph immediately and coalesces changes for slow readers.
@@ -252,6 +289,7 @@ public final class TaskBoard: Sendable {
         let resources = (state.registrations, state.handles)
         state.registrations = []
         state.handles = [:]
+        state.cancelledSubmissions = []
         return resources
       }
       withExtendedLifetime(registrations) {

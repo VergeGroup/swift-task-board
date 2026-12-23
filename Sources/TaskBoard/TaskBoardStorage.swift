@@ -87,6 +87,7 @@ struct BoardState: Sendable {
   var priorities: [TaskNodeID: TaskPriority] = [:]
   var waitsForTermination: Set<TaskNodeID> = []
   var cancelling: Set<TaskNodeID> = []
+  var retention = TaskBoard.Retention.all
 
   func snapshot() throws -> TaskBoardSnapshot {
     var projection = Projection()

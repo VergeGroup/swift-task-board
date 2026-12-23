@@ -105,11 +105,24 @@ extension TaskBoard {
     let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
       try await operation(value)
     }
+    state.withLock { $0.submissions[id] = (key, handle) }
     // Reserve the position here. Starting a separate task to submit would let
     // consecutive calls with the same key enter the queue out of order.
     trampoline.enqueue { [self] in
+      // The graph takes over before the entry goes away, so isRunning sees no gap.
+      defer {
+        let submission = state.withLock { state in
+          if state.handles[id] == nil { state.cancelledSubmissions.remove(id) }
+          return state.submissions.removeValue(forKey: id)
+        }
+        withExtendedLifetime(submission) {}
+      }
       do {
-        guard !handle.isCancelled() else { throw CancellationError() }
+        // Check both at once. A later command records its mark before it cancels the handle.
+        let isAdmissible = state.withLock {
+          $0.cancelledSubmissions.contains(id) || !handle.isCancelled()
+        }
+        guard isAdmissible else { throw CancellationError() }
         try await admit(id, key, mode, priority, assignee, .transient(work))
         state.withLock { $0.handles[id] = handle }
       } catch is CancellationError {
@@ -173,14 +186,52 @@ extension TaskBoard {
 
   // MARK: Cancellation
 
-  /// Queues a cancellation request. Await its value to check the storage write.
+  /// Cancels all pending and running operations.
+  ///
+  /// An in-memory board signals closures submitted with `task` before this returns.
+  /// Await the value to check the storage write.
   @discardableResult
-  public func cancelAll() -> Task<Void, Error> { cancel(query: .all) }
+  public func cancelAll() -> Task<Void, Error> {
+    cancel(query: .all, signalling: { _ in true })
+  }
+
+  /// Cancels pending and running operations with this key.
+  ///
+  /// An in-memory board signals closures submitted with `task` before this returns.
+  @discardableResult
+  public func cancel(key: String) -> Task<Void, Error> {
+    cancel(query: .key(key), signalling: { $0 == key })
+  }
 
   /// Cancels the registrations matching the query at this position in the queue.
   /// A running worker may continue cleanup after the request has committed.
   @discardableResult
   public func cancel(query: Query) -> Task<Void, Error> {
+    cancel(query: query, signalling: nil)
+  }
+
+  /// Signals matching closures without waiting for the queue. Only an in-memory
+  /// board can, because a rejected storage write must leave its operations intact.
+  private func cancel(query: Query, signalling matches: (@Sendable (String) -> Bool)?) -> Task<Void, Error> {
+    var signals: [(handle: TaskHandle, worker: Task<Void, Never>?)] = []
+    if storage == nil, let matches {
+      signals = state.withLock { state in
+        guard !state.closed else { return [] }
+        var signals: [(handle: TaskHandle, worker: Task<Void, Never>?)] = []
+        for (id, submission) in state.submissions
+        where matches(submission.key) && !submission.handle.isCancelled() {
+          state.cancelledSubmissions.insert(id)
+          signals.append((submission.handle, nil))
+        }
+        for id in state.board.active(.all) {
+          guard let handle = state.handles[id], let node = state.board.graph[id], matches(node.key)
+          else { continue }
+          signals.append((handle, state.workers[id]))
+        }
+        return signals
+      }
+    }
+
     let reply = TaskReply()
     trampoline.enqueue { [self] in
       do {
@@ -194,12 +245,14 @@ extension TaskBoard {
         reply.finish(.failure(error))
       }
     }
+    // A signal can run a cancellation handler that submits a replacement. The
+    // command above already holds its position, so it cannot match that work.
+    for signal in signals {
+      signal.handle.cancel()
+      signal.worker?.cancel()
+    }
     return Task { _ = try await reply.wait() }
   }
-
-  /// Queues cancellation of pending and running operations with this key.
-  @discardableResult
-  public func cancel(key: String) -> Task<Void, Error> { cancel(query: .key(key)) }
 
   /// Queues cancellation of one registration.
   @discardableResult
@@ -236,7 +289,10 @@ extension TaskBoard {
   }
 
   func finishHandle(_ id: TaskNodeID, _ result: Result<any Sendable, Error>) {
-    let handle = state.withLock { $0.handles.removeValue(forKey: id) }
+    let handle = state.withLock { state in
+      state.cancelledSubmissions.remove(id)
+      return state.handles.removeValue(forKey: id)
+    }
     handle?.reply.finish(result)
   }
 

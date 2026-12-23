@@ -152,7 +152,7 @@ extension TaskBoard {
       let outcome: Outcome
       do {
         // Cross the claim installation boundary before calling user work.
-        let cancelled = self?.state.withLock { $0.handles[claim.taskID]?.isCancelled() ?? false }
+        let cancelled = self?.state.withLock { $0.isCancelled(claim.taskID) }
         guard cancelled == false else { throw CancellationError() }
         try Task.checkCancellation()
         let result = try await attempt(claim) { [weak self] updated in
@@ -189,7 +189,7 @@ extension TaskBoard {
         let id = claim.taskID
         var next = state.withLock { $0.board }
         let result: Result<any Sendable, Error>?
-        let cancelled = state.withLock { $0.handles[id]?.isCancelled() == true }
+        let cancelled = state.withLock { $0.isCancelled(id) }
         if next.cancelling.contains(id) || cancelled {
           try next.graph.release(claim)
           try next.remove(id)

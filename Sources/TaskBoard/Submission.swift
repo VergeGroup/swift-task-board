@@ -115,6 +115,11 @@ extension BoardState {
   /// Completed operations cannot be retried. Release their captures while
   /// retaining the node for history and dependency tracking.
   mutating func finish(_ claim: TaskClaim) throws {
+    if retention == .unfinished {
+      try graph.release(claim)
+      try remove(claim.taskID)
+      return
+    }
     if case .transient = graph[claim.taskID]?.work {
       try graph.save(claim, work: .transient(AnyTransientTask { context in
         throw TaskGraphError.invalidStatus(context.taskID)
@@ -132,5 +137,7 @@ extension BoardState {
         try graph.setDependencies(node.dependencies.subtracting([claim.taskID]), for: id)
       }
     }
+    // Submission modes only create termination waits, so no successor still needs this result.
+    if retention == .unfinished { try remove(claim.taskID) }
   }
 }
