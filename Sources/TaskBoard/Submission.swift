@@ -89,18 +89,12 @@ extension TaskBoard {
 }
 
 extension BoardState {
-  private static let unfinished = TaskBoard.Query.anyOf(.pending, .running)
-
-  /// A committed task can finish before its handle receives the final reply.
   func activeKey(for id: TaskNodeID) -> String? {
-    guard !cancelling.contains(id), let node = graph[id], Self.unfinished.matches(node) else {
-      return nil
-    }
-    return node.key
+    cancelling.contains(id) ? nil : graph[id]?.key
   }
 
   func active(_ query: TaskBoard.Query) -> Set<TaskNodeID> {
-    graph.ids(matching: .allOf(Self.unfinished, query)).subtracting(cancelling)
+    graph.ids(matching: query).subtracting(cancelling)
   }
 
   /// Retain running claims through cancellation cleanup. A replacement never
@@ -122,32 +116,23 @@ extension BoardState {
     waitsForTermination.remove(id)
   }
 
-  /// Completed operations cannot be retried. Release their captures while
-  /// retaining the node for history and dependency tracking.
+  /// Release the claim and remove its node in the same unpublished edit.
   mutating func finish(_ claim: TaskClaim) throws {
-    if retention == .unfinished {
-      try graph.release(claim)
-      try remove(claim.taskID)
-      return
-    }
-    if case .transient = graph[claim.taskID]?.work {
-      try graph.save(claim, work: .transient(AnyTransientTask { context in
-        throw TaskGraphError.invalidStatus(context.taskID)
-      }))
-    }
-    try graph.finish(claim)
+    try graph.release(claim)
+    try remove(claim.taskID)
   }
 
-  /// A failed attempt satisfies a submission wait. Structural dependencies
-  /// declared in a graph still require a successful completion.
-  mutating func fail(_ claim: TaskClaim, message: String) throws {
-    try graph.fail(claim, message: message)
-    for id in graph.dependents(of: claim.taskID) where waitsForTermination.contains(id) {
-      if let node = graph[id] {
-        try graph.setDependencies(node.dependencies.subtracting([claim.taskID]), for: id)
-      }
+  /// Explicit plan edges require success. Discard only that branch, stopping
+  /// at submission waits, which are satisfied by any terminal outcome.
+  mutating func fail(_ claim: TaskClaim) throws {
+    var blocked = graph.dependents(of: claim.taskID)
+    try finish(claim)
+    while let id = blocked.popFirst() {
+      guard !waitsForTermination.contains(id) else { continue }
+      blocked.formUnion(graph.dependents(of: id))
+      // A discarded join must not pass unrelated prerequisites to its waiters.
+      try graph.setDependencies([], for: id)
+      try remove(id)
     }
-    // Submission modes only create termination waits, so no successor still needs this result.
-    if retention == .unfinished { try remove(claim.taskID) }
   }
 }

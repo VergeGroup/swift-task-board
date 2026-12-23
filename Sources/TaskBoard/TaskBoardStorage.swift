@@ -3,8 +3,8 @@ import TaskGraph
 
 /// A versioned, portable representation of the durable part of a board.
 ///
-/// Records are in topological order. A running attempt is saved as pending
-/// so a restored board never accepts a claim from a previous process.
+/// Records contain only unfinished work, in topological order. A running
+/// attempt is stored as pending so restoration never reuses a previous claim.
 public struct TaskBoardSnapshot: Codable, Sendable, Equatable {
   public let version: Int
   public let tasks: [Record]
@@ -66,6 +66,27 @@ public struct TaskBoardStorage: Sendable {
 /// Carries incoming edges through omitted vertices in a single topological pass.
 private struct Projection {
   private var skipped: [TaskNodeID: Set<TaskNodeID>] = [:]
+  private var failed: Set<TaskNodeID> = []
+
+  /// Older snapshots and standalone plans can contain history. A completed
+  /// edge is satisfied. A failed edge rules out successors that require success.
+  mutating func unfinished(
+    _ id: TaskNodeID, status: TaskStatus, dependencies: Set<TaskNodeID>, waitsForTermination: Bool
+  ) -> Set<TaskNodeID>? {
+    switch status {
+    case .completed:
+      break
+    case .failed:
+      failed.insert(id)
+    case .pending, .running:
+      if waitsForTermination || failed.isDisjoint(with: dependencies) {
+        return resolve(dependencies)
+      }
+      failed.insert(id)
+    }
+    omit(id, inheriting: [])
+    return nil
+  }
 
   func resolve(_ dependencies: Set<TaskNodeID>) -> Set<TaskNodeID> {
     var result: Set<TaskNodeID> = []
@@ -87,7 +108,6 @@ struct BoardState: Sendable {
   var priorities: [TaskNodeID: TaskPriority] = [:]
   var waitsForTermination: Set<TaskNodeID> = []
   var cancelling: Set<TaskNodeID> = []
-  var retention = TaskBoard.Retention.all
 
   func snapshot() throws -> TaskBoardSnapshot {
     var projection = Projection()
@@ -98,21 +118,30 @@ struct BoardState: Sendable {
         projection.omit(node.id, inheriting: dependencies)
         continue
       }
-      var status = node.status
-      if case .running = status { status = .pending }
       tasks.append(.init(
         id: node.id, key: node.key, task: try task.encode(), dependencies: dependencies,
         waitsForTermination: waitsForTermination.contains(node.id),
-        assignee: node.assignee, status: status,
+        assignee: node.assignee, status: .pending,
         priority: priorities[node.id, default: .medium].rawValue
       ))
     }
     return TaskBoardSnapshot(version: 1, tasks: tasks)
   }
 
-  init(graph: TaskBoard.Graph = .init()) {
-    self.graph = graph
-    self.graph.recoverInterruptedTasks()
+  init() {}
+
+  /// Import only the remaining plan and invalidate claims from its previous owner.
+  init(graph plan: TaskBoard.Graph, schema: TaskSchema) throws {
+    var projection = Projection()
+    for node in plan.nodes {
+      guard let dependencies = projection.unfinished(
+        node.id, status: node.status, dependencies: node.dependencies, waitsForTermination: false
+      ) else { continue }
+      try schema.validate(node.work)
+      try graph.insert(
+        id: node.id, key: node.key, work: node.work, dependencies: dependencies,
+        assignee: node.assignee)
+    }
   }
 
   init(
@@ -131,7 +160,10 @@ struct BoardState: Sendable {
     }
     var projection = Projection()
     for item in snapshot.tasks {
-      let dependencies = projection.resolve(item.dependencies)
+      guard let dependencies = projection.unfinished(
+        item.id, status: item.status, dependencies: item.dependencies,
+        waitsForTermination: item.waitsForTermination
+      ) else { continue }
       let task: ExecutableTask
       do {
         task = .persistent(try schema.decode(item.task))
@@ -149,7 +181,7 @@ struct BoardState: Sendable {
       }
       try graph.insert(
         id: item.id, key: item.key, work: task, dependencies: dependencies,
-        assignee: item.assignee, status: item.status)
+        assignee: item.assignee)
       priorities[item.id] = TaskPriority(rawValue: item.priority)
       if item.waitsForTermination { waitsForTermination.insert(item.id) }
     }

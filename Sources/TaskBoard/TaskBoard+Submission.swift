@@ -328,13 +328,4 @@ extension TaskBoard {
       finishHandle(id, .success(()))
     }
   }
-
-  /// Retries failed work. A handle from the failed attempt retains its original error.
-  public func retry(_ id: TaskNodeID) async throws {
-    try await trampoline.perform { [self] in
-      var next = try editableState()
-      try next.graph.retry(id)
-      try await commit(next)
-    }
-  }
 }

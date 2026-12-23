@@ -10,8 +10,7 @@ struct SubmissionStateTests {
 
   /// Owns the board that runs closures capturing it, as a view model would.
   private final class Owner: Sendable {
-    let board: TaskBoard
-    init(retention: TaskBoard.Retention) { board = TaskBoard(retention: retention) }
+    let board = TaskBoard()
     func fail() -> Task<Void, Error> { board.task(key: "work") { [self] in try reject() } }
     private func reject() throws { throw Failure.offline }
   }
@@ -131,10 +130,10 @@ struct SubmissionStateTests {
     #expect(!board.isRunning(key: "send"))
   }
 
-  @Test func unfinishedRetentionReleasesTheOwnerOfAFailedClosure() async throws {
+  @Test func failureReleasesTheOwnerOfTheClosure() async throws {
     weak var released: Owner?
     do {
-      let owner = Owner(retention: .unfinished)
+      let owner = Owner()
       released = owner
       await #expect(throws: Failure.offline) { try await owner.fail().value }
       await owner.board.waitForAll()
@@ -145,8 +144,8 @@ struct SubmissionStateTests {
     #expect(released == nil)
   }
 
-  @Test func unfinishedRetentionKeepsTerminationOrderAcrossFailures() async throws {
-    let board = TaskBoard(retention: .unfinished)
+  @Test func removingFailedWorkKeepsTerminationOrder() async throws {
+    let board = TaskBoard()
     let gate = Gate()
     let first = board.task(key: "save") {
       await gate.wait()
@@ -164,12 +163,11 @@ struct SubmissionStateTests {
     #expect(board.graph.nodes.isEmpty)
   }
 
-  @Test func defaultRetentionKeepsFailedWorkForARetry() async throws {
+  @Test func aFailedTaskDisappearsBeforeItsErrorIsDelivered() async throws {
     let board = TaskBoard()
     let job = board.task(key: "save") { throw Failure.offline }
     await #expect(throws: Failure.offline) { try await job.value }
-    let node = try #require(board.graph.nodes.first)
-    #expect(node.status == .failed("offline"))
-    try await board.retry(node.id)
+    #expect(!board.isRunning(key: "save"))
+    #expect(board.graph.isEmpty)
   }
 }

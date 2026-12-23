@@ -8,7 +8,7 @@ import Testing
 struct PersistenceTests {
   private enum Failure: Error { case offline, disk }
 
-  /// Fails only on the first checkpoint. A retry must receive the saved value.
+  /// Throws after saving a checkpoint unless migration supplied a later offset.
   private struct Transfer: PersistentTask {
     static let typeID = "transfer"
     var offset = 0
@@ -40,26 +40,22 @@ struct PersistenceTests {
     }
   }
 
-  @Test func fileRoundTripPreservesFailureAndRetriesFromCheckpoint() async throws {
+  @Test func throwingAfterACheckpointRemovesTheFileRecord() async throws {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: file) }
     let schema = TaskSchema { Transfer.self }
     let board = try await TaskBoard.open(
       schema: schema, storage: .file(at: file), schemaMismatchPolicy: .discard)
-    let id = try await board.insert(key: "upload", task: Transfer())
+    try await board.insert(key: "upload", task: Transfer())
     await board.waitForAll()
-    #expect(board.graph[id]?.status == .failed("offline"))
+    #expect(board.graph.isEmpty)
+    #expect(try await TaskBoardStorage.file(at: file).load()?.tasks.isEmpty == true)
     try await board.shutdown()
 
     let restored = try await TaskBoard.open(
-      schema: schema, storage: .file(at: file), schemaMismatchPolicy: .preconditionFailure)
-    #expect(restored.graph[id]?.status == .failed("offline"))
-    try await restored.retry(id)
-    await restored.waitForAll()
-    let saved = try #require(try restored.snapshot().tasks.first)
-    #expect(saved.id == id)
-    #expect(saved.status.isCompleted)
-    #expect(try JSONDecoder().decode(Transfer.self, from: saved.task.payload).offset == 10)
+      schema: .empty, storage: .file(at: file), schemaMismatchPolicy: .preconditionFailure)
+    #expect(restored.graph.isEmpty)
+    try await restored.shutdown()
   }
 
   @Test func stopReleasesAnInterruptedWorkerAndRestoreUsesTheSavedValue() async throws {
@@ -78,7 +74,70 @@ struct PersistenceTests {
     let restored = try await TaskBoard.open(
       schema: schema, storage: storage, schemaMismatchPolicy: .discard)
     await restored.waitForAll()
-    #expect(restored.graph[id]?.status.isCompleted == true)
+    #expect(restored.graph[id] == nil)
+    #expect(try await storage.load()?.tasks.isEmpty == true)
+  }
+
+  /// Simulates the version 1 wire format while using public APIs for the board.
+  @Test func openingLegacyHistoryPrunesFailedBranchesBeforeDecodingWork() async throws {
+    let schema = TaskSchema { Publish.self }
+    var plan = TaskBoard.Graph()
+    let work = ExecutableTask.persistent(AnyPersistentTask(Publish()))
+    let done = try plan.insert(key: "done", work: work, dependsOn: [])
+    let failed = try plan.insert(key: "failed", work: work, dependsOn: [])
+    let blocked = try plan.insert(key: "blocked", work: work, dependsOn: [failed])
+    try plan.insert(key: "descendant", work: work, dependsOn: [blocked])
+    let ready = try plan.insert(key: "ready", work: work, dependsOn: [done])
+    let source = try TaskBoard(graph: plan, schema: schema)
+    let cleanup = try await source.insert(
+      key: "cleanup", mode: .waitForExisting(query: .key("blocked")), task: Publish())
+
+    // Older writers stored terminal nodes and their original payloads.
+    let data = try JSONEncoder().encode(source.snapshot())
+    var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    var tasks = try #require(json["tasks"] as? [[String: Any]])
+    for index in tasks.indices {
+      let status: TaskStatus
+      switch tasks[index]["key"] as? String {
+      case "done": status = .completed(by: "old")
+      case "failed": status = .failed("offline")
+      default: continue
+      }
+      tasks[index]["status"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(status))
+      var task = try #require(tasks[index]["task"] as? [String: Any])
+      task["typeID"] = "removed-type"
+      tasks[index]["task"] = task
+    }
+    json["tasks"] = tasks
+    let legacy = try JSONDecoder().decode(
+      TaskBoardSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+    let store = TaskBoardStorage.inMemory()
+    try await store.save(legacy)
+    let board = try await TaskBoard.open(
+      schema: schema, storage: store, schemaMismatchPolicy: .preconditionFailure, runners: [])
+    #expect(board.graph.readyIDs == [ready, cleanup])
+    #expect(board.graph.count == 2)
+    #expect(try await store.load() == board.snapshot())
+    #expect(try board.snapshot().tasks.allSatisfy { $0.status == .pending && $0.dependencies.isEmpty })
+  }
+
+  @Test func importingAnExistingGraphKeepsOnlyRunnableBranches() throws {
+    var plan = TaskBoard.Graph()
+    let work = ExecutableTask.transient(AnyTransientTask {})
+    let done = try plan.insert(key: "done", work: work, dependsOn: [])
+    let failed = try plan.insert(key: "failed", work: work, dependsOn: [])
+    try plan.insert(key: "blocked", work: work, dependsOn: [failed])
+    let interrupted = try plan.insert(key: "resume", work: work, dependsOn: [done])
+    let doneClaim = try plan.claim(done, by: "old")
+    try plan.finish(doneClaim)
+    let failedClaim = try plan.claim(failed, by: "old")
+    try plan.fail(failedClaim, message: "offline")
+    _ = try plan.claim(interrupted, by: "old")
+
+    let board = try TaskBoard(graph: plan)
+    #expect(board.graph.nodes.map(\.id) == [interrupted])
+    #expect(board.graph.readyIDs == [interrupted])
+    #expect(plan.count == 4)
   }
 
   @Test func discardedAndTransientNodesForwardIncomingEdges() async throws {
@@ -127,12 +186,14 @@ struct PersistenceTests {
     }
     let restored = try TaskBoard(
       restoring: snapshot, schema: migrated, schemaMismatchPolicy: .preconditionFailure)
+    let migratedTask = try #require(try restored.snapshot().tasks.first)
+    #expect(try JSONDecoder().decode(Transfer.self, from: migratedTask.task.payload).offset == 4)
     restored.start()
     await restored.waitForAll()
-    #expect(restored.graph[id]?.status.isCompleted == true)
+    #expect(restored.graph[id] == nil)
   }
 
-  @Test func unregisteredTaskIsRejectedButExplicitOptOutKeepsInMemoryProgress() async throws {
+  @Test func unregisteredTaskIsRejectedButExplicitOptOutRunsWithoutStorage() async throws {
     let board = TaskBoard()
     await #expect(throws: TaskBoardError.unregisteredType("transfer")) {
       try await board.insert(key: "upload", task: Transfer())
@@ -140,10 +201,7 @@ struct PersistenceTests {
     #expect(board.graph.isEmpty)
     let id = try await board.insert(key: "upload", task: AnyTransientTask(Transfer()))
     await board.waitForAll()
-    #expect(board.graph[id]?.status == .failed("offline"))
-    try await board.retry(id)
-    await board.waitForAll()
-    #expect(board.graph[id]?.status.isCompleted == true)
+    #expect(board.graph[id] == nil)
     #expect(try board.snapshot().tasks.isEmpty)
   }
 
@@ -193,6 +251,23 @@ struct PersistenceTests {
     #expect(board.graph.isEmpty)
   }
 
+  @Test func finalSaveFailureCanFlushAnEmptyBoardWithoutReplayingWork() async throws {
+    let store = Store(failOnWrite: 2)
+    let board = try await TaskBoard.open(
+      schema: TaskSchema { Publish.self },
+      storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
+      schemaMismatchPolicy: .discard)
+    try await board.insert(key: "post", task: Publish())
+    await board.waitForAll()
+    #expect(board.storageError != nil)
+    #expect(board.graph.isEmpty)
+    #expect(try board.snapshot().tasks.isEmpty)
+    #expect(await store.snapshots.last?.tasks.count == 1)
+    try await board.flush()
+    #expect(board.storageError == nil)
+    #expect(await store.snapshots.map { $0.tasks.count } == [1, 0])
+  }
+
   @Test func completionSaveFailurePausesSuccessorsUntilFlush() async throws {
     let store = Store(failOnWrite: 3)
     let board = try await TaskBoard.open(
@@ -204,13 +279,13 @@ struct PersistenceTests {
     let b = try await board.insert(key: "a", mode: .waitForExisting, task: Publish())
     board.start()
     for await graph in board.graphs() {
-      if graph[a]?.status.isCompleted == true { break }
+      if graph[a] == nil { break }
     }
     #expect(board.storageError != nil)
     #expect(board.graph[b]?.status == .pending)
     try await board.flush()
     await board.waitForAll()
-    #expect(board.graph[b]?.status.isCompleted == true)
+    #expect(board.graph[b] == nil)
     #expect(board.storageError == nil)
   }
 
@@ -245,12 +320,14 @@ struct PersistenceTests {
     }
     let board = TaskBoard(schema: schema, runners: [])
     let first = try await board.insert(key: "send", task: Transfer())
-    let second = try await board.insert(key: "send", mode: .waitForExisting, task: Publish())
+    let second = try await board.insert(
+      key: "send", mode: .waitForExisting, assignee: "editor", task: Publish())
     let restored = try TaskBoard(
       restoring: board.snapshot(), schema: schema, schemaMismatchPolicy: .discard)
     restored.start()
-    await restored.waitForAll()
-    #expect(restored.graph[first]?.status == .failed("offline"))
-    #expect(restored.graph[second]?.status.isCompleted == true)
+    for await graph in restored.graphs() where graph[first] == nil { break }
+    #expect(restored.graph.readyIDs == [second])
+    try await restored.complete(second, by: "editor")
+    #expect(try restored.snapshot().tasks.isEmpty)
   }
 }

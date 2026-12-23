@@ -169,7 +169,7 @@ extension TaskBoard {
     }
   }
 
-  /// Preserve the original error for the handle and a description for the graph.
+  /// Deliver the original result to the caller. Only interruption preserves work.
   private enum Outcome: Sendable {
     case success(any Sendable)
     case interrupted
@@ -193,8 +193,7 @@ extension TaskBoard {
         let result: Result<any Sendable, Error>?
         let cancelled = state.withLock { $0.runtimes[id]?.isCancelled == true }
         if next.cancelling.contains(id) || cancelled {
-          try next.graph.release(claim)
-          try next.remove(id)
+          try next.finish(claim)
           result = .failure(CancellationError())
         } else {
           switch outcome {
@@ -205,7 +204,7 @@ extension TaskBoard {
             try next.graph.release(claim)
             result = nil
           case .failure(let error):
-            try next.fail(claim, message: String(describing: error))
+            try next.fail(claim)
             result = .failure(error)
           }
         }

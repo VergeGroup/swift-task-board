@@ -2,7 +2,7 @@ extension TaskBoard {
   /// Process-local resources owned by one task ID, independent of graph history.
   ///
   /// A closure has a handle from synchronous acceptance through its final reply.
-  /// Inserted, restored and retried work only needs a runtime during an attempt.
+  /// Inserted and restored work only needs a runtime during an attempt.
   enum TaskRuntime: Sendable {
     /// The graph cannot supply the key until the submission commits.
     case queued(key: String, handle: TaskHandle)

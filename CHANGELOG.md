@@ -4,7 +4,9 @@
 
 - **`isRunning(key:)`** answers synchronously and includes closures that have yet to reach the graph.
 - **`cancel(key:)` and `cancelAll()`** signal closures on an in-memory board before returning.
-- **`TaskBoard(retention: .unfinished)`** removes tasks once they complete or fail. A failed closure no longer retains its captures. The default remains `.all`, which supports `retry`.
+- **Breaking change** — `TaskBoard` keeps only unfinished work. Success and failure remove the node and checkpoint. Replace `TaskBoard.retry(_:)` with retry logic inside the operation. The returned Swift task still delivers the original value or error.
+- A failed prerequisite removes work that requires its success. Termination waits still advance. `TaskGraph` and `GraphBoard` keep their history and retry APIs.
+- Opening a version 1 snapshot removes terminal history and unreachable branches before running the remaining tasks.
 
 ## 1.0.0 (2026-12-22)
 

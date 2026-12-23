@@ -39,6 +39,8 @@ For the full editor, try [TaskGraphBoard](Examples/TaskGraphBoard). Open the exa
 
 ## Installation
 
+This README describes the development branch. For the released 1.0.0 behavior, see the [1.0.0 README](https://github.com/VergeGroup/swift-task-board/blob/1.0.0/README.md).
+
 Use Swift 6.0 or later. The library targets macOS 13, iOS 16, tvOS 16, watchOS 10 and visionOS 1 or later. The macOS example requires macOS 14. The package has no external dependencies.
 
 ```swift
@@ -72,13 +74,13 @@ Choose the result that the caller needs.
 
 The board accepts commands synchronously and processes them in order with a single asynchronous trampoline. A suspended save leaves the last committed graph available to readers. Each command evaluates its mode against the previous committed result. A failed replacement leaves the original task intact. The runners execute eligible work concurrently.
 
-Read `board.graph[id]` or `board.count(query: .key("preview"))` synchronously. A newly queued command may still be awaiting commitment. For synchronous admission, such as disabling a button, use `board.isRunning(key: "preview")`. It includes closures that `task` has just accepted and excludes cancelled handles. Observe changes with `for await graph in board.graphs()`. Each stream starts with the current graph and coalesces updates. Completed and failed nodes remain in the graph. A count includes only active registrations.
+Read `board.graph[id]` or `board.count(query: .key("preview"))` synchronously. A newly queued command may still be awaiting commitment. For synchronous admission, such as disabling a button, use `board.isRunning(key: "preview")`. It includes closures that `task` has just accepted and excludes cancelled handles. Observe changes with `for await graph in board.graphs()`. Each stream starts with the current graph and coalesces updates. The graph contains unfinished work, including cancellation cleanup. A count excludes that cleanup.
 
-Call `job.cancel()` to target that submission, even when other jobs share its key. The job waits for cooperative cleanup before reporting cancellation. A failed job keeps its error after a graph retry. Only the handle carries the typed result. Use `await board.waitForAll()` to wait for the work accepted through this point in the queue, including cancellation cleanup. Later submissions do not extend the wait.
+Call `job.cancel()` to target that submission, even when other jobs share its key. The job waits for cooperative cleanup before reporting cancellation. The handle keeps the typed result or original error after the node disappears. Use `await board.waitForAll()` to wait for the work accepted through this point in the queue, including cancellation cleanup. Later submissions do not extend the wait.
 
 On an in-memory board, `cancel(key:)` and `cancelAll()` signal closures submitted with `task` before they return. A board with storage waits for its write first.
 
-By default the graph keeps finished tasks. A failed closure also keeps its captures so you can retry it, which retains an owner that holds the board. Use `TaskBoard(retention: .unfinished)` for a long-lived board that only needs handles. It removes tasks once they complete or fail. Handles still deliver results and errors.
+**Task lifetime.** Returning or throwing ends the operation and removes its node and checkpoint. Handle recoverable errors and retry inside the closure or `perform`. A backoff sleep keeps the runner slot occupied. For work submitted with `insert`, report execution failures inside the task. The returned ID only confirms admission. Use `GraphBoard` if you need retained outcomes or explicit retries.
 
 | Mode | Behavior at submission |
 | --- | --- |
@@ -144,7 +146,7 @@ await board.unregister(runner.id)
 ```
 
 - Declare a nested `Dependencies` or share a type with `typealias`. Omit it to use `Void`, which every runner provides. Register each type once per runner. Two distinct structs with identical fields are different types.
-- The task receives only its requested value and can read `context.runnerID`. The schema decodes the task independently of runner availability. A retry binds the current runner's value. The registry and services stay in memory.
+- The task receives only its requested value and can read `context.runnerID`. The schema decodes the task independently of runner availability. A resumed task binds the current runner's value. The registry and services stay in memory.
 - Assignment, the runner's query and the dependency type must all match. The first eligible runner in registration order gets the claim. Use `board.register(runner, matching: .key("cover"))` to restrict a runner. Use per-account boards or explicit reservations when the same dependency type could represent different accounts.
 - The runner limits simultaneous attempts on that board. A task type's `maxConcurrentTasks` applies across all keys and runners on that board.
 - `await board.unregister(runner.id)` stops new assignments immediately and waits for the runner's current operations and their outcome writes. Success and failure take their usual paths. A pending task can run on another compatible runner. Explicit task cancellation, board stop and shutdown can still interrupt work.
@@ -181,18 +183,18 @@ func openExports(at url: URL) async throws -> TaskBoard {
 }
 ```
 
-Open once per destination. On a new request, call `try await board.insert(key: "export", task: Export())`. Opening the same file on a later launch automatically starts eligible pending tasks. Each attempt enters `perform` from the beginning with the last saved value. Use `try await board.retry(id)` for a failed attempt. Deduplicate external effects with stable IDs because a crash can occur between the effect and the save.
+Open once per destination. On a new request, call `try await board.insert(key: "export", task: Export())`. Opening the same file on a later launch automatically starts eligible pending tasks. Each attempt enters `perform` from the beginning with the last saved value. A thrown error ends the task even if it saved progress. Only interrupted work resumes. Deduplicate external effects with stable IDs because a crash can occur between the effect and the save.
 
 - Register every persistent type before inserting it. Keep its ID stable and unique. The default decoder requires an exact version match. Provide `TaskSchema(Export.self) { encoded in ... }` for custom migrations.
-- Supply the mismatch policy explicitly. The board validates all records before scheduling. `.discard` reports incompatible tasks to the optional callback and forwards their prerequisites to successors. `.preconditionFailure` traps on mismatch. Invalid graph structure and file read errors throw.
+- Supply the mismatch policy explicitly. The board validates the full graph structure and decodes the remaining work before scheduling. `.discard` reports incompatible tasks to the optional callback and forwards their prerequisites to successors. `.preconditionFailure` traps on mismatch. Invalid graph structure and file read errors throw.
 - Closures, `TransientTask` values and explicit opt-outs such as `AnyTransientTask(Export())` stay in memory. The last form supports in-memory checkpoints. Omitted tasks pass their prerequisites to durable successors. Only use durable work for a prerequisite that must survive a restart.
-- `try board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. Use `TaskBoardStorage(load:save:)` for custom storage. Use a single board per destination. Storage callbacks may read committed state or enqueue work. Awaiting another command on the same board from a storage callback would deadlock its trampoline.
-- The board saves durable submissions before launching work. A failed submission write leaves existing operations intact. If a worker outcome cannot be saved, the board retains it in memory and pauses scheduling. Inspect `board.storageError` and retry with `try await board.flush()`.
-- Reserved work, missing runners, failed prerequisites and storage errors may delay `waitForAll()` indefinitely. Call `await board.stop()` to interrupt workers cooperatively. Unfinished handles remain live across `board.start()`. Call `try await board.shutdown()` before transferring storage ownership. Shutdown cancels outstanding handles and saves unfinished durable work for restoration.
+- `try board.snapshot()` exports a Codable `TaskBoardSnapshot`. Running claims become pending. When opening older snapshots, the board removes completed and failed records before decoding their payloads. It saves the reduced snapshot before starting workers if any records were dropped. Use `TaskBoardStorage(load:save:)` for custom storage. Use a single board per destination. Storage callbacks may read committed state or enqueue work. Awaiting another command on the same board from a storage callback would deadlock its trampoline.
+- The board saves durable submissions before launching work. A failed submission write leaves existing operations intact. If saving a worker’s final update fails, the board keeps the updated graph in memory and pauses scheduling. The previous snapshot on disk can replay that work after a crash. Inspect `board.storageError` and retry with `try await board.flush()`.
+- Reserved work, missing runners and storage errors may delay `waitForAll()` indefinitely. Call `await board.stop()` to interrupt workers cooperatively. Unfinished handles remain live across `board.start()`. Call `try await board.shutdown()` before transferring storage ownership. Shutdown cancels outstanding handles and saves unfinished durable work for restoration.
 
 ### Migrating from ConcurrencyTaskManager
 
-Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Review cancellation and failure handling first. A graph dependency requires success, while `.waitForExisting` also proceeds after a failure.
+Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Review cancellation and failure handling first. On `TaskBoard`, a thrown error removes the branch that depends on that success. Independent work continues. A `.waitForExisting` task can proceed after either success or failure.
 
 ## Run a worker and finish a review
 

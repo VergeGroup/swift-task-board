@@ -14,18 +14,25 @@ struct TrampolineTests {
 
   /// Stops a replacement exactly between computing the next snapshot and
   /// acknowledging it. No executor scheduling or wall-clock delays are assumed.
-  private struct ReplacementStore: Sendable {
+  private actor ReplacementStore {
     let saving = Gate()
     let release = Gate()
-    let fail: Bool
+    private var rejectNextRemoval: Bool
 
-    var storage: TaskBoardStorage {
+    init(fail: Bool) { rejectNextRemoval = fail }
+
+    nonisolated var storage: TaskBoardStorage {
       TaskBoardStorage(load: { nil }) { snapshot in
-        if snapshot.tasks.isEmpty {
-          await saving.open()
-          await release.wait()
-          if fail { throw Failure.disk }
-        }
+        if snapshot.tasks.isEmpty { try await self.removeLastRecord() }
+      }
+    }
+
+    private func removeLastRecord() async throws {
+      await saving.open()
+      await release.wait()
+      if rejectNextRemoval {
+        rejectNextRemoval = false
+        throw Failure.disk
       }
     }
   }
@@ -80,7 +87,7 @@ struct TrampolineTests {
     #expect(replacement.isCancelled)
     board.register(.init(id: "local"))
     #expect(try await last.value == "last")
-    #expect(board.graph.nodes.map(\.key) == ["preview"])
+    #expect(board.graph.isEmpty)
     #expect(try board.snapshot().tasks.isEmpty)
   }
 
@@ -143,7 +150,7 @@ struct TrampolineTests {
     await #expect(throws: CancellationError.self) { try await cancelled.value }
     board.register(.init(id: "worker"))
     #expect(try await first.value == 1)
-    #expect(board.graph.count == 1)
+    #expect(board.graph.isEmpty)
   }
 
   @Test func synchronousSubmissionsAreEvaluatedInOrder() async throws {
@@ -163,9 +170,12 @@ struct TrampolineTests {
   @Test func waitForAllIncludesQueuedSubmissionsAndFastWorkers() async throws {
     let board = TaskBoard(runners: [.init(id: "runner", maxConcurrentTasks: 8)])
     for wave in 1...8 {
-      for i in 1...16 { board.task(key: "\(wave)-\(i)") {} }
+      let jobs = (1...16).map { i in board.task(key: "\(wave)-\(i)") { i } }
       await board.waitForAll()
-      #expect(board.graph.count(matching: .completed) == wave * 16)
+      #expect(board.graph.isEmpty)
+      for (index, job) in jobs.enumerated() {
+        #expect(try await job.value == index + 1)
+      }
       #expect(board.count() == 0)
     }
   }
@@ -184,7 +194,7 @@ struct TrampolineTests {
       return values
     }
     #expect(results == Set(1...100))
-    #expect(board.graph.count(matching: .completed) == 100)
+    #expect(board.graph.isEmpty)
   }
 
   @Test func predicatesCanReadAndEnqueueWithoutRecursingIntoTheCurrentCommit() async throws {
@@ -195,14 +205,16 @@ struct TrampolineTests {
       submission.enqueue()
     }
     let first = board.task(key: "first", mode: mode) {}
+    for await update in board.graphs() where update.count == 2 { break }
+    let nodes = board.graph.nodes
+    #expect(nodes.map(\.key) == ["first", "second"])
+    let id = try #require(nodes.first?.id)
+    #expect(nodes.last?.dependencies == [id])
     board.register(.init(id: "runner"), matching: .matching { [weak board] node in
       board?.graph[node.id]?.isReady == true
     })
     try await first.value
     await board.waitForAll()
-    let nodes = board.graph.nodes
-    #expect(nodes.map(\.key) == ["first", "second"])
-    let id = try #require(nodes.first?.id)
-    #expect(nodes.last?.dependencies == [id])
+    #expect(board.graph.isEmpty)
   }
 }

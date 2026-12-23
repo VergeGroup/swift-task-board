@@ -59,7 +59,8 @@ struct ExecutionTests {
     try await eventually { await trace.events.contains("3") }
     await trace.resumeAll()
     await board.waitForAll()
-    #expect(board.graph.count(matching: .completed) == 3)
+    #expect(await trace.events.sorted() == ["1", "2", "3"])
+    #expect(board.graph.isEmpty)
   }
 
   @Test func submissionOrderSurvivesFailureAndRejectsBusyWork() async throws {
@@ -80,9 +81,9 @@ struct ExecutionTests {
     let later = try await board.insert(key: "upload") { await trace.hold("later") }
     try await eventually { await trace.waiting["later"] != nil }
     await trace.resume("first")
-    try await eventually { board.graph[next]?.status.isCompleted == true }
-    #expect(board.graph[later]?.status.isCompleted == false)
-    #expect(board.graph[first]?.status == .failed("offline"))
+    try await eventually { board.graph[next] == nil }
+    #expect(board.graph[later] != nil)
+    #expect(board.graph[first] == nil)
     await trace.resume("later")
     await board.waitForAll()
     #expect(await trace.events == ["first", "later", "export"])
@@ -112,26 +113,44 @@ struct ExecutionTests {
     #expect(await trace.events == ["active", "replacement", "after"])
   }
 
-  @Test func explicitGraphRequiresSuccessAndSupportsHumanReview() async throws {
+  @Test func failureDropsOnlySuccessDependentsAndReleasesTerminationWaits() async throws {
+    var graph = TaskBoard.Graph()
+    let draft = try graph.insert(
+      key: "draft", work: .transient(AnyTransientTask { throw Failure.offline }), dependsOn: [])
+    let review = try graph.insert(
+      key: "review", work: .transient(AnyTransientTask {}), dependsOn: [], assignee: "editor")
+    let publish = try graph.insert(
+      key: "publish", work: .transient(AnyTransientTask { Issue.record("Published") }),
+      dependsOn: [draft, review])
+    try graph.insert(
+      key: "notify", work: .transient(AnyTransientTask { Issue.record("Notified") }),
+      dependsOn: [publish, draft])
+    let board = try TaskBoard(graph: graph)
+    let cleanup = board.task(key: "cleanup", mode: .waitForExisting(query: .key("publish"))) { 42 }
+    board.start()
+    #expect(try await cleanup.value == 42)
+    #expect(board.graph.nodes.map(\.id) == [review])
+    try await board.complete(review, by: "editor")
+    #expect(board.graph.isEmpty)
+  }
+
+  @Test func manualSuccessRemovesThePrerequisiteAndStartsItsSuccessor() async throws {
     var graph = TaskBoard.Graph()
     let trace = Trace()
     let draft = try graph.insert(
-      key: "draft", work: .transient(AnyTransientTask { throw Failure.offline }), dependsOn: [])
-    let publish = try graph.insert(
+      key: "draft", work: .transient(AnyTransientTask {}), dependsOn: [], assignee: "editor")
+    try graph.insert(
       key: "publish", work: .transient(AnyTransientTask { await trace.record("published") }),
       dependsOn: [draft])
     let board = try TaskBoard(graph: graph)
     board.start()
-    try await eventually { board.graph.contains(matching: .failed) }
-    #expect(board.graph[publish]?.isReady == false)
-    try await board.assign(draft, to: "editor")
-    try await board.retry(draft)
     await #expect(throws: TaskGraphError.assignedToAnotherRunner(draft)) {
       try await board.complete(draft, by: "other")
     }
     try await board.complete(draft, by: "editor")
     await board.waitForAll()
     #expect(await trace.events == ["published"])
+    #expect(board.graph.isEmpty)
   }
 
   @Test func customModeAndRunnerFilterWorkAfterStop() async throws {
@@ -179,28 +198,28 @@ struct ExecutionTests {
     #expect(!board.register(.init(id: runner.id)))
     let joined = Task {
       await board.unregister(runner.id)
-      #expect(board.graph[second]?.status == .failed("offline"))
+      #expect(board.graph[second] == nil)
     }
     drain.cancel()
     await trace.resume("one")
-    try await eventually { board.graph[first]?.status == .completed(by: runner.id) }
+    try await eventually { board.graph[first] == nil }
     #expect(board.graph[queued]?.status == .pending)
     #expect(board.runnerStatus(runner.id) == .draining)
     #expect(board.count(query: .running) == 1)
 
     let reserved = try await board.insert(key: "reserved", assignee: runner.id) {}
     board.register(TaskRunner(id: "secondary") { trace })
-    try await eventually { board.graph[queued]?.status == .completed(by: "secondary") }
+    try await eventually { board.graph[queued] == nil }
     #expect(board.graph[reserved]?.status == .pending)
     await trace.resume("two")
     await drain.value
     await joined.value
     #expect(board.runnerStatus(runner.id) == nil)
-    #expect(board.graph[second]?.status == .failed("offline"))
+    #expect(board.graph[second] == nil)
     #expect(board.graph[reserved]?.status == .pending)
     #expect(board.register(runner))
     await board.waitForAll()
-    #expect(board.graph[reserved]?.status == .completed(by: runner.id))
+    #expect(board.graph[reserved] == nil)
     #expect(await trace.events.sorted() == ["one", "queued", "two"])
   }
 
@@ -231,7 +250,7 @@ struct ExecutionTests {
 
     let trace = Trace()
     let storage = TaskBoardStorage(load: { nil }) { snapshot in
-      if snapshot.tasks.first?.status.isCompleted == true {
+      if snapshot.tasks.isEmpty {
         await trace.hold("saving")
       }
     }
@@ -245,7 +264,7 @@ struct ExecutionTests {
     #expect(board.count(query: .running) == 1)
     await trace.resume("saving")
     await drain.value
-    #expect(board.graph[id]?.status == .completed(by: "worker"))
+    #expect(board.graph[id] == nil)
     #expect(board.runnerStatus("worker") == nil)
   }
 

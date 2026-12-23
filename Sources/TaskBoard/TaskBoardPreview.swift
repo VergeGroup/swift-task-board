@@ -57,6 +57,10 @@ private struct TaskBoardPreview: View {
       }
       if let failure { Text(failure).foregroundStyle(.red) }
       Divider()
+      if graph.isEmpty {
+        Label("No remaining tasks", systemImage: "tray")
+          .foregroundStyle(.secondary)
+      }
       ForEach(graph.nodes) { node in
         HStack {
           Text(node.key)
@@ -73,10 +77,8 @@ private struct TaskBoardPreview: View {
             Text(node.isReady ? "Waiting for runner" : "Waiting").foregroundStyle(.secondary)
           case .running(let claim):
             Label(claim.runnerID.rawValue, systemImage: "play.fill").foregroundStyle(.orange)
-          case .completed(let participant):
-            Label(participant.rawValue, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-          case .failed:
-            Text("Failed").foregroundStyle(.red)
+          case .completed, .failed:
+            EmptyView()
           }
         }
       }

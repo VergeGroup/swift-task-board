@@ -1,7 +1,10 @@
 import Foundation
 import TaskGraph
 
-/// Owns a graph of executable tasks, their workers and an optional durable store.
+/// Owns unfinished work, its workers and an optional durable store.
+///
+/// Returning or throwing removes the task. Handle recoverable errors inside
+/// the operation. Stopping the board preserves interrupted work for restart.
 ///
 /// Reads return the latest committed graph. Submissions enter a FIFO trampoline
 /// synchronously. Only that trampoline writes the graph, even across a suspended
@@ -23,7 +26,9 @@ public final class TaskBoard: Sendable {
     var board: BoardState
     var registrations: [Registration]
     var enabled: Bool
-    var lastSaved = TaskBoardSnapshot(version: 1, tasks: [])
+    /// A clean snapshot for write deduplication. Drop stale payloads when
+    /// importing legacy history or when a worker's final write fails.
+    var lastSaved: TaskBoardSnapshot?
     var storageError: (any Error)?
     var observers: [UUID: AsyncStream<Graph>.Continuation] = [:]
     var runtimes: [TaskNodeID: TaskRuntime] = [:]
@@ -43,41 +48,26 @@ public final class TaskBoard: Sendable {
     TaskRunner(id: "board", maxConcurrentTasks: .max)
   }
 
-  /// Which tasks remain in the graph after their last attempt.
-  public enum Retention: Sendable {
-    /// Keep completed tasks for history and failed tasks for a retry. A failed
-    /// closure keeps its captures, including an owner that holds this board.
-    case all
-    /// Remove tasks once they complete or fail and release their closures.
-    /// Handles still deliver results and errors. Failed tasks cannot be retried.
-    case unfinished
-  }
-
   /// Creates an empty in-memory board. Pass an empty runner list for manual execution.
-  public init(
-    schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner],
-    retention: Retention = .all
-  ) {
+  public init(schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]) {
     self.schema = schema
     self.storage = nil
-    var board = BoardState()
-    board.retention = retention
     self.state = TaskLock(State(
-      board: board, registrations: Registration.initial(runners), enabled: true))
+      board: BoardState(), registrations: Registration.initial(runners), enabled: true))
   }
 
   /// Takes over a plan after its old workers have stopped. Use start() to begin execution.
   public init(
     graph: Graph, schema: TaskSchema = .empty, runners: [TaskRunner] = [TaskBoard.standardRunner]
   ) throws {
-    for node in graph.nodes { try schema.validate(node.work) }
+    let plan = try BoardState(graph: graph, schema: schema)
     self.schema = schema
     self.storage = nil
     self.state = TaskLock(State(
-      board: BoardState(graph: graph), registrations: Registration.initial(runners), enabled: false))
+      board: plan, registrations: Registration.initial(runners), enabled: false))
   }
 
-  /// Validates the entire snapshot before a worker can start.
+  /// Validates the snapshot structure and decodes only work that can still run.
   public init(
     restoring snapshot: TaskBoardSnapshot, schema: TaskSchema,
     storage: TaskBoardStorage? = nil, schemaMismatchPolicy: SchemaMismatchPolicy,
@@ -91,10 +81,11 @@ public final class TaskBoard: Sendable {
       onFailure: onRestorationFailure)
     self.state = TaskLock(State(
       board: restored, registrations: Registration.initial(runners), enabled: false,
-      lastSaved: snapshot))
+      lastSaved: snapshot.tasks.count == restored.graph.count ? snapshot : nil))
   }
 
-  /// Opens a durable board. An absent snapshot creates a new board. Load errors propagate.
+  /// Opens a durable board. An absent snapshot creates a new board.
+  /// If restoration drops records, the reduced snapshot must save before execution.
   public static func open(
     schema: TaskSchema, storage: TaskBoardStorage, schemaMismatchPolicy: SchemaMismatchPolicy,
     runners: [TaskRunner] = [TaskBoard.standardRunner],
@@ -105,6 +96,8 @@ public final class TaskBoard: Sendable {
       restoring: snapshot, schema: schema, storage: storage,
       schemaMismatchPolicy: schemaMismatchPolicy, runners: runners,
       onRestorationFailure: onRestorationFailure)
+    // Rewrite legacy history and discarded records before starting any workers.
+    if board.state.withLock({ $0.lastSaved == nil }) { try await board.flush() }
     board.start()
     return board
   }
@@ -116,7 +109,7 @@ public final class TaskBoard: Sendable {
     for observer in observers.values { observer.finish() }
   }
 
-  /// The most recent committed graph. Queued commands are not yet visible.
+  /// The most recent committed unfinished work, including cancellation cleanup.
   public var graph: Graph { state.withLock { $0.board.graph } }
 
   /// Counts committed pending and running tasks, excluding cancellation cleanup.
@@ -159,16 +152,11 @@ public final class TaskBoard: Sendable {
   /// Blocked work or a missing runner may require intervention.
   public func waitForAll() async {
     let ids = await trampoline.barrier { [self] in
-      graph.ids(matching: .anyOf(.pending, .running))
+      graph.ids(matching: .all)
     }
     guard !ids.isEmpty else { return }
     for await update in graphs() {
-      if ids.allSatisfy({ id in
-        switch update[id]?.status {
-        case .pending, .running: false
-        default: true
-        }
-      }) { return }
+      if ids.allSatisfy({ update[$0] == nil }) { return }
     }
   }
 
@@ -234,7 +222,10 @@ public final class TaskBoard: Sendable {
     let (previous, observers) = state.withLock { state in
       let previous = state.board
       state.board = next
-      if let storageFailure { state.storageError = storageFailure }
+      if let storageFailure {
+        state.lastSaved = nil
+        state.storageError = storageFailure
+      }
       if let worker {
         // A stopped closure keeps its handle for the next attempt. Work without
         // a caller owns no runtime resources between attempts.
