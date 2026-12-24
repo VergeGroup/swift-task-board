@@ -1,8 +1,10 @@
+import TaskGraph
+
 extension TaskBoard {
   /// Process-local resources owned by one task ID, independent of graph history.
   ///
   /// A closure has a handle from synchronous acceptance through its final reply.
-  /// Inserted and restored work only needs a runtime during an attempt.
+  /// Inserted and restored work keeps a runtime through its final outcome write.
   enum TaskRuntime: Sendable {
     /// The graph cannot supply the key until the submission commits.
     case queued(key: String, handle: TaskHandle)
@@ -11,18 +13,18 @@ extension TaskBoard {
     case cancellationScheduled(key: String, handle: TaskHandle)
     /// The graph owns the work. A stopped attempt also returns here.
     case waiting(TaskHandle)
-    /// The worker owns the attempt until its outcome has been published.
-    case running(worker: Task<Void, Never>, handle: TaskHandle?)
+    /// Keep the runner identity through the final write, even after graph removal.
+    case running(worker: Task<Void, Never>, runner: RunnerID, handle: TaskHandle?)
 
     var handle: TaskHandle? {
       switch self {
       case .queued(_, let handle), .cancellationScheduled(_, let handle), .waiting(let handle): handle
-      case .running(_, let handle): handle
+      case .running(_, _, let handle): handle
       }
     }
 
     var worker: Task<Void, Never>? {
-      guard case .running(let worker, _) = self else { return nil }
+      guard case .running(let worker, _, _) = self else { return nil }
       return worker
     }
 

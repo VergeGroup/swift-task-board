@@ -221,13 +221,16 @@ struct SubmissionStateTests {
   @Test func removingFailedWorkKeepsTerminationOrder() async throws {
     let board = TaskBoard()
     let gate = Gate()
+    let started = Gate()
     let first = board.task(key: "save") {
+      await started.open()
       await gate.wait()
       throw Failure.offline
     }
     let second = board.task(key: "save", mode: .waitForExisting) { 2 }
     let third = board.task(key: "save", mode: .waitForExisting) { 3 }
     try await board.flush()
+    await started.wait()
     #expect(board.graph.count(matching: .pending) == 2)
     await gate.open()
     await #expect(throws: Failure.offline) { try await first.value }

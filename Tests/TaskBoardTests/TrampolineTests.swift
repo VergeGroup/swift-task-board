@@ -37,7 +37,32 @@ struct TrampolineTests {
     }
   }
 
-  @Test func failedSavePreservesTheBaselineForEveryFollowingMode() async throws {
+  @Test func releasingTheBoardCancelsOtherWorkDuringAnOutcomeWrite() async throws {
+    let store = ReplacementStore(fail: false)
+    var board: TaskBoard? = try await TaskBoard.open(
+      schema: TaskSchema { Upload.self }, storage: store.storage, schemaMismatchPolicy: .discard)
+    weak var original: TaskBoard?
+    original = board
+    let started = Gate()
+    let stopped = Gate()
+    let running = try #require(board?.task(key: "running") {
+      await started.open()
+      do { try await Task.sleep(for: .seconds(60)) }
+      catch is CancellationError { await stopped.open() }
+    })
+    await started.wait()
+    let waiting = try #require(board?.task(key: "waiting", dependencies: String.self) { _ in 42 })
+    try await board?.insert(key: "file", task: Upload())
+    await store.saving.wait()
+    board = nil
+    await stopped.wait()
+    #expect(original == nil)
+    await #expect(throws: CancellationError.self) { try await running.value }
+    await #expect(throws: CancellationError.self) { try await waiting.value }
+    await store.release.open()
+  }
+
+  @Test func modesUseTheNewGraphWhileRemovalIsStillSaving() async throws {
     let store = ReplacementStore(fail: true)
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
@@ -47,26 +72,26 @@ struct TrampolineTests {
     await store.saving.wait()
 
     let duplicate = board.task(key: "file", mode: .discardIfBusy) { 1 }
-    let successor = board.task(key: "file", mode: .waitForExisting) { 2 }
-    #expect(board.graph.nodes.map(\.id) == [original])
-    #expect(try board.snapshot().tasks.map(\.id) == [original])
-    #expect(board.count() == 1)
-    var updates = board.graphs().makeAsyncIterator()
-    #expect(await updates.next()?.nodes.map(\.id) == [original])
-
-    await store.release.open()
-    await #expect(throws: Failure.disk) { try await replacement.value }
+    let successor = try await board.insert(key: "file", mode: .waitForExisting) {}
     await #expect(throws: CancellationError.self) { try await duplicate.value }
-    #expect(duplicate.isCancelled)
-    try await board.flush()
-    #expect(board.graph.count == 2)
-    #expect(board.graph.nodes.last?.dependencies == [original])
-    try await board.complete(original, by: "editor")
+    #expect(board.graph[original] == nil)
+    #expect(try board.snapshot().tasks.isEmpty)
+    #expect(board.count() == 2)
+    let first = try #require(board.graph.nodes.first)
+    #expect(board.graph[successor]?.dependencies == [first.id])
+    var updates = board.graphs().makeAsyncIterator()
+    #expect(await updates.next()?.nodes.map(\.id) == [first.id, successor])
+
+    // Neither the registration nor execution needs the suspended write.
     board.register(.init(id: "worker"))
-    #expect(try await successor.value == 2)
+    #expect(try await replacement.value == 0)
+    await board.waitForAll()
+    await store.release.open()
+    try await board.flush()
+    #expect(board.graph.isEmpty)
   }
 
-  @Test func aFailedReplacementLeavesSameKeyClosuresIntact() async throws {
+  @Test func aFailedRemovalCannotUndoReplacement() async throws {
     let store = ReplacementStore(fail: true)
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
@@ -74,12 +99,13 @@ struct TrampolineTests {
     try await board.insert(key: "file", task: Upload())
     let original = board.task(key: "file") { 42 }
     let replacement = board.task(key: "file", mode: .cancelExisting) { 0 }
+    #expect(original.isCancelled)
     await store.saving.wait()
-    #expect(!original.isCancelled)
+    await #expect(throws: CancellationError.self) { try await original.value }
     await store.release.open()
-    await #expect(throws: Failure.disk) { try await replacement.value }
+    try await board.flush()
     board.register(.init(id: "worker"))
-    #expect(try await original.value == 42)
+    #expect(try await replacement.value == 0)
   }
 
   @Test func submissionsAndCancellationStayInOrderDuringAWrite() async throws {
@@ -93,7 +119,7 @@ struct TrampolineTests {
     let first = board.task(key: "preview") { "first" }
     let cancel = board.cancel(query: .anyOf(.key("preview"), .key("file")))
     let last = board.task(key: "preview", mode: .discardIfBusy) { "last" }
-    #expect(board.graph.nodes.map(\.id) == [original])
+    #expect(board.graph[original] == nil)
 
     await store.release.open()
     try await cancel.value
@@ -107,7 +133,7 @@ struct TrampolineTests {
     #expect(try board.snapshot().tasks.isEmpty)
   }
 
-  @Test func aRejectedCancellationPreservesTheDurableRegistration() async throws {
+  @Test func failedCancellationWriteKeepsTheRemovalInMemory() async throws {
     let store = ReplacementStore(fail: true)
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
@@ -115,12 +141,17 @@ struct TrampolineTests {
     let id = try await board.insert(key: "file", task: Upload())
     let cancellation = board.cancel(key: "file")
     await store.saving.wait()
-    #expect(board.graph[id]?.status == .pending)
+    #expect(board.graph[id] == nil)
     await store.release.open()
 
     await #expect(throws: Failure.disk) { try await cancellation.value }
-    #expect(try board.snapshot().tasks.map(\.id) == [id])
-    #expect(board.count(query: .key("file")) == 1)
+    #expect(try board.snapshot().tasks.isEmpty)
+    #expect(board.count(query: .key("file")) == 0)
+    #expect(board.storageError != nil)
+    board.register(.init(id: "local"))
+    let transient = board.task(key: "local") { 1 }
+    #expect(try await transient.value == 1)
+    try await board.flush()
     #expect(board.storageError == nil)
   }
 
@@ -133,7 +164,7 @@ struct TrampolineTests {
 
       func save() {
         guard let board, queued == nil else { return }
-        #expect(board.graph.isEmpty)
+        #expect(board.count(query: .key("file")) == 1)
         queued = board.task(key: "audit", mode: .waitForExisting(query: .key("file"))) { 42 }
       }
     }
@@ -146,12 +177,13 @@ struct TrampolineTests {
     let file = try await board.insert(key: "file", task: Upload())
     try await board.flush()
     let audit = try #require(await callback.queued)
+    try await board.flush()
     #expect(board.graph.nodes.last?.dependencies == [file])
     board.register(.init(id: "worker"))
     #expect(try await audit.value == 42)
   }
 
-  @Test func cancelledBeforeAdmissionDoesNotApplyTheMode() async throws {
+  @Test func withdrawingAReplacementCannotUndoSynchronousCancellation() async throws {
     let store = ReplacementStore(fail: false)
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
@@ -165,7 +197,7 @@ struct TrampolineTests {
 
     await #expect(throws: CancellationError.self) { try await cancelled.value }
     board.register(.init(id: "worker"))
-    #expect(try await first.value == 1)
+    await #expect(throws: CancellationError.self) { try await first.value }
     #expect(board.graph.isEmpty)
   }
 

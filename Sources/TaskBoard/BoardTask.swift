@@ -182,6 +182,11 @@ public enum ExecutableTask: Sendable {
     }
   }
 
+  var isPersistent: Bool {
+    if case .persistent = self { return true }
+    return false
+  }
+
   var type: ObjectIdentifier { operation.type }
   var limit: Int { operation.limit }
   func bind(to dependencies: TaskRunnerDependencies) -> Attempt? {

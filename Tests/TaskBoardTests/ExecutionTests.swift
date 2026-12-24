@@ -311,7 +311,7 @@ struct ExecutionTests {
     try await eventually { await trace.waiting["saving"] != nil }
     let drain = Task { await board.unregister("worker") }
     try await eventually { board.runnerStatus("worker") == .draining }
-    #expect(board.count(query: .running) == 1)
+    #expect(board.graph[id] == nil)
     await trace.resume("saving")
     await drain.value
     #expect(board.graph[id] == nil)

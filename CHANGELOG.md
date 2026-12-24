@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- On an in-memory board, `task` with `.cancelExisting` signals earlier same-key closures before returning. A cancelled closure waiting for its actor skips its body.
+- **Persistence behavior change** — `insert`, `assign` and `complete` return when the graph changes. Await `flush()` for durable confirmation. A failed save preserves graph edits and pauses new persistent starts. Retry `flush()` without resubmitting work.
+- The board signals cancellation before saving. Await the cancellation handle to confirm persistence. Eligible transient tasks can run during a suspended or failed write.
+- With or without storage, `task` with `.cancelExisting` signals earlier same-key closures before returning. A cancelled closure waiting for its actor skips its body.
 
 ## 2.0.0 (2026-12-23)
 

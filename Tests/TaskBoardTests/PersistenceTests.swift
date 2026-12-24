@@ -127,6 +127,24 @@ struct PersistenceTests {
     #expect(board.graph.readyIDs == [ready, descendant, cleanup])
   }
 
+  @Test func startingADirectRestorationPersistsDroppedRecordsBeforeRunning() async throws {
+    let schema = TaskSchema {
+      Transfer.self
+      Publish.self
+    }
+    let source = TaskBoard(schema: schema, runners: [])
+    try await source.insert(key: "obsolete", task: Transfer())
+    let retained = try await source.insert(key: "current", task: Publish())
+    let store = Store()
+    let board = try TaskBoard(
+      restoring: source.snapshot(), schema: TaskSchema { Publish.self },
+      storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
+      schemaMismatchPolicy: .discard)
+    board.start()
+    await board.waitForAll()
+    #expect(await store.snapshots.map { $0.tasks.map(\.id) } == [[retained], []])
+  }
+
   @Test func importingAGraphReleasesTerminalEdgesAndResumesInterruptedWork() throws {
     var plan = TaskBoard.Graph()
     let work = ExecutableTask.transient(AnyTransientTask {})
@@ -243,18 +261,58 @@ struct PersistenceTests {
       try await group.waitForAll()
     }
     try await board.insert(key: "transient") {}
+    try await board.flush()
     #expect(await store.snapshots.map { $0.tasks.count } == Array(1...24))
   }
 
-  @Test func rejectedSaveDoesNotAdmitAWorker() async throws {
+  @Test func retryingTheSaveRunsTheOriginalRegistrationOnce() async throws {
+    actor Log {
+      var attempts: [TaskNodeID] = []
+      func record(_ id: TaskNodeID) { attempts.append(id) }
+    }
+    struct Receipt: PersistentTask {
+      typealias Dependencies = Log
+      static let typeID = "receipt"
+      func perform(context: PersistentTaskContext<Self>) async throws {
+        await context.dependencies.record(context.taskID)
+      }
+    }
+    let log = Log()
+    let saving = Gate()
+    let resume = Gate()
+    let store = Store(failOnWrite: 1)
+    let board = try await TaskBoard.open(
+      schema: TaskSchema { Receipt.self },
+      storage: TaskBoardStorage(load: { nil }) { snapshot in
+        await saving.open()
+        await resume.wait()
+        try await store.save(snapshot)
+      },
+      schemaMismatchPolicy: .discard, runners: [.init(id: "runner") { log }])
+    let id = try await board.insert(key: "receipt", task: Receipt())
+    await saving.wait()
+    #expect(board.graph[id]?.status == .pending)
+    let transient = board.task(key: "refresh") { 1 }
+    #expect(try await transient.value == 1)
+    #expect(await log.attempts.isEmpty)
+    await resume.open()
+    try await board.flush()
+    await board.waitForAll()
+    #expect(await log.attempts == [id])
+    #expect(await store.snapshots.map { $0.tasks.map(\.id) } == [[id], []])
+    #expect(board.storageError == nil)
+  }
+
+  @Test func rejectedSaveKeepsTheRegisteredIDAndDefersExecution() async throws {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Publish.self },
       storage: TaskBoardStorage(load: { nil }, save: { _ in throw Failure.disk }),
       schemaMismatchPolicy: .discard)
-    await #expect(throws: Failure.disk) {
-      try await board.insert(key: "publish", task: Publish())
-    }
-    #expect(board.graph.isEmpty)
+    let id = try await board.insert(key: "publish", task: Publish())
+    await #expect(throws: Failure.disk) { try await board.flush() }
+    #expect(board.graph[id]?.status == .pending)
+    #expect(board.storageError != nil)
+    #expect(try board.snapshot().tasks.map(\.id) == [id])
   }
 
   @Test func finalSaveFailureCanFlushAnEmptyBoardWithoutReplayingWork() async throws {
@@ -287,15 +345,18 @@ struct PersistenceTests {
     for await graph in board.graphs() {
       if graph[a] == nil { break }
     }
+    // The graph can advance before the storage callback reports failure.
+    await board.unregister(TaskBoard.standardRunner.id)
     #expect(board.storageError != nil)
     #expect(board.graph[b]?.status == .pending)
+    board.register(TaskBoard.standardRunner)
     try await board.flush()
     await board.waitForAll()
     #expect(board.graph[b] == nil)
     #expect(board.storageError == nil)
   }
 
-  @Test func failedReplacementKeepsTheRunningClaimAndCheckpoint() async throws {
+  @Test func failedSaveKeepsTheReplacementAndRetiresTheOldClaim() async throws {
     let store = Store(failOnWrite: 3)
     let board = try await TaskBoard.open(
       schema: TaskSchema { Interrupted.self },
@@ -306,16 +367,19 @@ struct PersistenceTests {
       if case .persistent(let task) = graph[id]?.work,
         (task.value as? Interrupted)?.started == true { break }
     }
-    await #expect(throws: Failure.disk) {
-      try await board.insert(key: "a", mode: .cancelExisting, task: Interrupted())
-    }
-    #expect(board.count(query: .running) == 1)
-    #expect(board.graph.nodes.map(\.id) == [id])
-    #expect(try board.snapshot() == (await store.snapshots.last))
+    let newID = try await board.insert(
+      key: "a", mode: .cancelExisting, assignee: "editor", task: Interrupted())
+    for await graph in board.graphs() where graph[id] == nil { break }
+    await board.unregister(TaskBoard.standardRunner.id)
+    #expect(board.storageError != nil)
+    #expect(board.graph.nodes.map(\.id) == [newID])
+    #expect(try board.snapshot().tasks.map(\.id) == [newID])
+    #expect(await store.snapshots.last?.tasks.first?.id == id)
     try await board.shutdown()
+    #expect(try board.snapshot() == (await store.snapshots.last))
     await #expect(throws: TaskBoardError.closed) { try await board.flush() }
     var iterator = board.graphs().makeAsyncIterator()
-    #expect(await iterator.next()?[id]?.status == .pending)
+    #expect(await iterator.next()?[newID]?.status == .pending)
     #expect(await iterator.next() == nil)
   }
 

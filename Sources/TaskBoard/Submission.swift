@@ -39,8 +39,8 @@ extension TaskBoard {
 
     /// Request cancellation of current operations with this key.
     ///
-    /// On an in-memory board, `task` signals earlier same-key closures before
-    /// returning. Cancelling the replacement cannot undo those signals.
+    /// `task` signals earlier same-key closures before returning, even during
+    /// a save. Cancelling the replacement cannot undo those signals.
     public static var cancelExisting: Self {
       Self(cancelsSameKey: true) { context in
         context.cancel(query: context.sameKey)

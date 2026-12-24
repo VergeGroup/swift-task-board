@@ -1,7 +1,8 @@
 import TaskGraph
 
 extension TaskBoard {
-  /// Registers a task with a known decoder and stores it before execution.
+  /// Returns the ID once the graph accepts the task. On a durable board,
+  /// execution waits for persistence. Await `flush()` to confirm the save.
   @discardableResult
   public func insert<T: PersistentTask>(
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
@@ -65,7 +66,7 @@ extension TaskBoard {
 
   /// Accepts a closure synchronously and returns a handle for this submission.
   ///
-  /// Await the handle's value for the result or the original admission, storage
+  /// Await the handle's value for the result or the original admission
   /// or operation error. Cancelling the handle targets only this submission.
   /// Use `insert` instead when you need a committed graph ID.
   @discardableResult
@@ -127,7 +128,7 @@ extension TaskBoard {
         guard state.withLock({ $0.runtimes[id]?.shouldAdmit == true }) else {
           throw CancellationError()
         }
-        try await admit(id, key, mode, priority, assignee, .transient(work))
+        try admit(id, key, mode, priority, assignee, .transient(work))
         state.withLock { $0.runtimes[id]?.markCommitted() }
       } catch {
         state.withLock { $0.runtimes[id] = nil }
@@ -142,7 +143,7 @@ extension TaskBoard {
     // concurrent cancellation must never observe one without the other.
     let signals = state.withLock { state -> [TaskRuntime]? in
       guard !state.closed else { return nil }
-      let signals = storage == nil && mode.cancelsSameKey
+      let signals = mode.cancelsSameKey
         ? CancellationTarget.key(key).prepareSignals(in: &state) : []
       state.runtimes[id] = .queued(key: key, handle: handle)
       trampoline.enqueue(command)
@@ -165,7 +166,7 @@ extension TaskBoard {
       try await trampoline.perform { [self] in
         guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
         let id = TaskNodeID()
-        try await admit(id, key, mode, priority, assignee, work)
+        try admit(id, key, mode, priority, assignee, work)
         return id
       }
     } onCancel: {
@@ -173,12 +174,11 @@ extension TaskBoard {
     }
   }
 
-  /// Runs only on the trampoline. Evaluate the mode once against the most
-  /// recent commit, including the outcome of any preceding storage write.
+  /// Evaluate the mode once against the latest graph, including unsaved edits.
   private func admit(
     _ id: TaskNodeID, _ key: String, _ mode: Mode, _ priority: TaskPriority,
     _ assignee: RunnerID?, _ work: ExecutableTask
-  ) async throws {
+  ) throws {
     var next = try editableState()
     var submission = Submission(key: key, state: next)
     mode.submit(&submission)
@@ -188,15 +188,16 @@ extension TaskBoard {
     try next.graph.insert(
       id: id, key: key, work: work, dependencies: submission.dependencies, assignee: assignee)
     next.priorities[id] = priority
-    try await commit(next)
+    publish(next)
     notifyCancellation(submission.cancellations)
+    if work.isPersistent || !submission.cancellations.isEmpty { persist(next) }
   }
 
   // MARK: Cancellation
 
   /// Cancels all pending and running operations.
   ///
-  /// An in-memory board signals closures submitted with `task` before this returns.
+  /// Signals closures submitted with `task` before returning, even during a save.
   /// Await the value to check the storage write.
   @discardableResult
   public func cancelAll() -> Task<Void, Error> {
@@ -205,7 +206,7 @@ extension TaskBoard {
 
   /// Cancels pending and running operations with this key.
   ///
-  /// An in-memory board signals closures submitted with `task` before this returns.
+  /// Signals closures submitted with `task` before returning, even during a save.
   @discardableResult
   public func cancel(key: String) -> Task<Void, Error> {
     cancel(target: .key(key))
@@ -256,18 +257,17 @@ extension TaskBoard {
         var next = try editableState()
         let ids = next.active(target.query)
         try next.cancel(ids)
-        try await commit(next)
+        publish(next)
         notifyCancellation(ids)
-        reply.finish(.success(()))
+        persist(next, reply: reply)
       } catch {
         reply.finish(.failure(error))
       }
     }
-    // Durable writes can fail. Defer their signals until the command commits.
     // Never evaluate an application-defined query while holding the board lock.
     let signals = state.withLock { state -> [TaskRuntime] in
       defer { trampoline.enqueue(command) }
-      guard storage == nil, !state.closed else { return [] }
+      guard !state.closed else { return [] }
       return target.prepareSignals(in: &state)
     }
     deliverCancellation(signals)
@@ -336,7 +336,8 @@ extension TaskBoard {
     try await trampoline.perform { [self] in
       var next = try editableState()
       try next.graph.assign(id, to: runner)
-      try await commit(next)
+      publish(next)
+      persist(next)
     }
   }
 
@@ -350,8 +351,9 @@ extension TaskBoard {
       }
       let claim = try next.graph.claim(id, by: runner)
       try next.finish(claim)
-      try await commit(next)
+      publish(next)
       finishHandle(id, .success(()))
+      persist(next)
     }
   }
 }

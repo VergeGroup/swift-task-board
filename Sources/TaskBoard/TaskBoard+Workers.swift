@@ -61,9 +61,8 @@ extension TaskBoard {
         return (nil, nil)
       }
       let registration = state.registrations.remove(at: index)
-      let current = state.runtimes.compactMap { taskID, runtime -> Task<Void, Never>? in
-        guard let worker = runtime.worker, case .running(let claim) = state.board.graph[taskID]?.status,
-          claim.runnerID == id else { return nil }
+      let current = state.runtimes.values.compactMap { runtime -> Task<Void, Never>? in
+        guard case .running(let worker, let runner, _) = runtime, runner == id else { return nil }
         return worker
       }
       guard !current.isEmpty else { return (registration, nil) }
@@ -113,6 +112,7 @@ extension TaskBoard {
       guard let node = graph[id], types[node.work.type, default: 0] < node.work.limit else {
         continue
       }
+      if node.work.isPersistent, writer?.isCurrent == false { continue }
       for registration in registrations {
         let runnerID = registration.runner.id
         // Predicates may synchronously read the board. Never invoke one under
@@ -126,7 +126,8 @@ extension TaskBoard {
           do {
             let claim = try state.board.graph.claim(id, by: runnerID)
             let worker = makeWorker(attempt, claim: claim, priority: state.board.priorities[id])
-            state.runtimes[id] = .running(worker: worker, handle: state.runtimes[id]?.handle)
+            state.runtimes[id] = .running(
+              worker: worker, runner: runnerID, handle: state.runtimes[id]?.handle)
             return true
           } catch {
             preconditionFailure("Ready task could not be claimed: \(error)")
@@ -158,14 +159,21 @@ extension TaskBoard {
         guard cancelled == false else { throw CancellationError() }
         try Task.checkCancellation()
         let result = try await attempt(claim) { [weak self] updated in
-          guard let self else { throw CancellationError() }
-          try await self.checkpoint(claim, updated)
+          guard let reply = try await self?.checkpoint(claim, updated) else {
+            throw CancellationError()
+          }
+          _ = try await reply.wait()
+          try Task.checkCancellation()
         }
         outcome = .finished(.success(result))
       } catch {
         outcome = Task.isCancelled ? .interrupted : .finished(.failure(error))
       }
-      await self?.resolve(claim, outcome)
+      // A suspended write must not keep the board and its other workers alive.
+      if let reply = await self?.resolve(claim, outcome) {
+        _ = try? await reply.wait()  // The writer exposes any failure via storageError.
+        self?.state.withLock { $0.runtimes[claim.taskID] = nil }
+      }
     }
   }
 
@@ -175,18 +183,25 @@ extension TaskBoard {
     case interrupted
   }
 
-  private func checkpoint(_ claim: TaskClaim, _ updated: ExecutableTask) async throws {
+  private func checkpoint(_ claim: TaskClaim, _ updated: ExecutableTask) async throws -> TaskReply {
     try await trampoline.perform { [self] in
       var next = state.withLock { $0.board }
       guard !next.cancelling.contains(claim.taskID) else { throw CancellationError() }
       try next.graph.save(claim, work: updated)
-      try await commit(next)
+      publish(next)
+      let reply = TaskReply()
+      if updated.isPersistent {
+        persist(next, reply: reply)
+      } else {
+        reply.finish(.success(()))
+      }
+      return reply
     }
   }
 
-  private func resolve(_ claim: TaskClaim, _ outcome: Outcome) async {
+  private func resolve(_ claim: TaskClaim, _ outcome: Outcome) async -> TaskReply? {
     do {
-      try await trampoline.perform { [self] in
+      return try await trampoline.perform { [self] () -> TaskReply? in
         let id = claim.taskID
         let (board, cancelled) = state.withLock { state in
           (state.board, state.board.cancelling.contains(id) || state.runtimes[id]?.isCancelled == true)
@@ -199,8 +214,17 @@ extension TaskBoard {
         case .interrupted:
           try next.graph.release(claim)
         }
-        try await commit(next, finishing: id)
+        if writer != nil, board.graph[id]?.work.isPersistent == true, case .finished = resolution {
+          // Publish removal now. Keep the worker joinable by unregister and
+          // waitForAll until the outcome reaches the ordered writer.
+          publish(next)
+          let reply = TaskReply()
+          persist(next, reply: reply)
+          return reply
+        }
+        publish(next, finishing: id)
         if case .finished(let result) = resolution { finishHandle(id, result) }
+        return nil
       }
     } catch {
       preconditionFailure("Lost worker claim: \(error)")
