@@ -5,9 +5,16 @@ extension TaskBoard {
   /// Keep this synchronous and free of side effects. Only the resulting edges
   /// and edits are retained in the graph.
   public struct Mode: Sendable {
+    /// Only the built-in replacement can identify its targets before admission.
+    let cancelsSameKey: Bool
     let submit: @Sendable (inout Submission) -> Void
 
     public init(_ submit: @escaping @Sendable (inout Submission) -> Void) {
+      self.init(cancelsSameKey: false, submit)
+    }
+
+    private init(cancelsSameKey: Bool, _ submit: @escaping @Sendable (inout Submission) -> Void) {
+      self.cancelsSameKey = cancelsSameKey
       self.submit = submit
     }
 
@@ -31,8 +38,11 @@ extension TaskBoard {
     }
 
     /// Request cancellation of current operations with this key.
+    ///
+    /// On an in-memory board, `task` signals earlier same-key closures before
+    /// returning. Cancelling the replacement cannot undo those signals.
     public static var cancelExisting: Self {
-      Self { context in
+      Self(cancelsSameKey: true) { context in
         context.cancel(query: context.sameKey)
         context.enqueue()
       }

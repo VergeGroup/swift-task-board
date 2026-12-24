@@ -91,7 +91,9 @@ Read `board.graph[id]` or `board.count(query: .key("preview"))` synchronously. A
 
 Call `job.cancel()` to target that submission, even when other jobs share its key. The job waits for cooperative cleanup before reporting cancellation. The handle keeps the typed result or original error after the node disappears. Use `await board.waitForAll()` to wait for the work accepted through this point in the queue, including cancellation cleanup. Later submissions do not extend the wait.
 
-On an in-memory board, `cancel(key:)` and `cancelAll()` signal closures submitted with `task` before they return. A board with storage waits for its write first.
+On an in-memory board, `task(key: "preview", mode: .cancelExisting) { ... }` signals earlier `task` closures with the same key before returning. The same timing applies to `cancel(key:)` and `cancelAll()`. Cancelling the replacement cannot undo those signals. A closure waiting to enter its actor checks cancellation there before its body runs. Once the body starts, cancellation is cooperative.
+
+The board evaluates queries and custom modes in queue order. Work submitted with `insert` receives cancellation at commit. A board with storage waits for a successful commit before signalling any replacement cancellation.
 
 **Task lifetime.** Returning or throwing ends the operation and removes its node and checkpoint. Handle recoverable errors and retry inside the closure or `perform`. A backoff sleep keeps the runner slot occupied. For work submitted with `insert`, report execution failures inside the task. The returned ID only confirms admission. Use `GraphBoard` if you need retained outcomes or explicit retries.
 

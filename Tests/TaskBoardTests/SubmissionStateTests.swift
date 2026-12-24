@@ -8,6 +8,80 @@ import Testing
 struct SubmissionStateTests {
   private enum Failure: Error { case offline }
 
+  /// Holds actor jobs between dispatch and entry into the operation.
+  private final class PausableExecutor: SerialExecutor {
+    let queue = DispatchQueue(label: "TaskBoardTests.operation")
+    let arrivals = AsyncStream<Void>.makeStream()
+
+    func enqueue(_ job: UnownedJob) {
+      queue.async { job.runSynchronously(on: self.asUnownedSerialExecutor()) }
+      arrivals.continuation.yield(())
+    }
+  }
+
+  /// A controllable stand-in for a busy MainActor.
+  @globalActor private actor OperationActor {
+    static let shared = OperationActor()
+    nonisolated let executor = PausableExecutor()
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+  }
+
+  @Test func replacementSkipsOperationsAlreadyDispatchedToTheirActor() async throws {
+    let board = TaskBoard(runners: [.init(id: "worker", maxConcurrentTasks: 2) { 42 }])
+    let executor = OperationActor.shared.executor
+    executor.queue.suspend()
+    var arrivals = executor.arrivals.stream.makeAsyncIterator()
+    let first = board.task(key: "appearance") { @OperationActor in
+      Issue.record("Replaced closure ran")
+    }
+    let second = board.task(key: "appearance", dependencies: Int.self) { @OperationActor _ in
+      Issue.record("Replaced closure with dependencies ran")
+    }
+    _ = await arrivals.next()
+    _ = await arrivals.next()
+    let latest = board.task(key: "appearance", mode: .cancelExisting) { 3 }
+    executor.queue.resume()
+    await #expect(throws: CancellationError.self) { try await first.value }
+    await #expect(throws: CancellationError.self) { try await second.value }
+    #expect(try await latest.value == 3)
+  }
+
+  @Test(arguments: [false, true])
+  func replacementSignalsSameKeyClosuresBeforeAdmission(withdrawReplacement: Bool) async throws {
+    let board = TaskBoard()
+    let started = Gate()
+    let running = board.task(key: "send") {
+      await started.open()
+      try await Task.sleep(for: .seconds(60))
+    }
+    await started.wait()
+    let waiting = board.task(key: "send", dependencies: String.self) { _ in }
+    try await board.flush()
+    let gate = DispatchSemaphore(value: 0)
+    let other = board.task(key: "other", mode: .init { submission in
+      gate.wait()
+      submission.enqueue()
+    }) {}
+    let queued = board.task(key: "send") { Issue.record("Replaced closure ran") }
+    let latest = board.task(key: "send", mode: .cancelExisting) { 42 }
+    #expect(running.isCancelled)
+    #expect(waiting.isCancelled)
+    #expect(queued.isCancelled)
+    #expect(!other.isCancelled)
+    if withdrawReplacement { latest.cancel() }
+    gate.signal()
+    try await other.value
+    await #expect(throws: CancellationError.self) { try await running.value }
+    await #expect(throws: CancellationError.self) { try await waiting.value }
+    await #expect(throws: CancellationError.self) { try await queued.value }
+    if withdrawReplacement {
+      await #expect(throws: CancellationError.self) { try await latest.value }
+    } else {
+      #expect(try await latest.value == 42)
+    }
+    #expect(!board.isRunning(key: "send"))
+  }
+
   /// Owns the board that runs closures capturing it, as a view model would.
   private final class Owner: Sendable {
     let board = TaskBoard()

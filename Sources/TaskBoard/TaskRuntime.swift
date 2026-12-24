@@ -52,9 +52,10 @@ extension TaskBoard {
       if case .queued(_, let handle) = self { self = .waiting(handle) }
     }
 
-    /// Preserve an earlier withdrawal by the caller if both cancellations race.
-    mutating func scheduleCancellation() {
-      guard case .queued(let key, let handle) = self, !handle.isCancelled() else { return }
+    /// Block a claim between unlocking and delivering cancellation. Preserve
+    /// an earlier withdrawal by the caller if both cancellations race.
+    mutating func scheduleCancellation(key: String) {
+      guard worker == nil, let handle, !handle.isCancelled() else { return }
       self = .cancellationScheduled(key: key, handle: handle)
     }
   }

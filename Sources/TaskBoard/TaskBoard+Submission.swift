@@ -74,9 +74,16 @@ extension TaskBoard {
     assignee: RunnerID? = nil,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) () async throws -> Value
   ) -> Task<Value, Error> {
-    task(key: key, mode: mode, priority: priority, assignee: assignee, dependencies: Void.self) { _ in
-      try await operation()
+    // Check on the original actor after any time spent waiting for it.
+    // The worker's earlier check cannot see a replacement during that hop.
+    @Sendable func invoke(isolation: isolated (any Actor)?) async throws -> Value {
+      try Task.checkCancellation()
+      return try await operation()
     }
+    let work = AnyTransientTask(returning: Value.self, dependencies: Void.self) { _ in
+      try await invoke(isolation: operation.isolation)
+    }
+    return submitClosure(key, mode, priority, assignee, work)
   }
 
   /// Queues work immediately and waits for a runner that provides the requested type.
@@ -85,6 +92,19 @@ extension TaskBoard {
     key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
     assignee: RunnerID? = nil, dependencies: D.Type,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (D) async throws -> Value
+  ) -> Task<Value, Error> {
+    @Sendable func invoke(_ value: D, isolation: isolated (any Actor)?) async throws -> Value {
+      try Task.checkCancellation()
+      return try await operation(value)
+    }
+    let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
+      try await invoke(value, isolation: operation.isolation)
+    }
+    return submitClosure(key, mode, priority, assignee, work)
+  }
+
+  private func submitClosure<Value: Sendable>(
+    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: RunnerID?, _ work: AnyTransientTask
   ) -> Task<Value, Error> {
     let id = TaskNodeID()
     let reply = TaskReply()
@@ -102,9 +122,6 @@ extension TaskBoard {
     let handle = TaskHandle(
       isCancelled: { task.isCancelled }, cancel: { task.cancel() },
       allowsManualCompletion: Value.self == Void.self, reply: reply)
-    let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
-      try await operation(value)
-    }
     let command: AsyncTrampoline.Command = { [self] in
       do {
         guard state.withLock({ $0.runtimes[id]?.shouldAdmit == true }) else {
@@ -123,13 +140,19 @@ extension TaskBoard {
     }
     // Publish the queued handle and reserve its FIFO position together. A
     // concurrent cancellation must never observe one without the other.
-    let accepted = state.withLock { state in
-      guard !state.closed else { return false }
+    let signals = state.withLock { state -> [TaskRuntime]? in
+      guard !state.closed else { return nil }
+      let signals = storage == nil && mode.cancelsSameKey
+        ? CancellationTarget.key(key).prepareSignals(in: &state) : []
       state.runtimes[id] = .queued(key: key, handle: handle)
       trampoline.enqueue(command)
-      return true
+      return signals
     }
-    if !accepted { reply.finish(.failure(TaskBoardError.closed)) }
+    if let signals {
+      deliverCancellation(signals)
+    } else {
+      reply.finish(.failure(TaskBoardError.closed))
+    }
     return task
   }
 
@@ -219,7 +242,7 @@ extension TaskBoard {
           let key = runtime.queuedKey ?? state.board.activeKey(for: id)
         else { continue }
         if case .key(let target) = self, target != key { continue }
-        if runtime.queuedKey != nil { state.runtimes[id]?.scheduleCancellation() }
+        state.runtimes[id]?.scheduleCancellation(key: key)
         signals.append(runtime)
       }
       return signals
@@ -247,13 +270,17 @@ extension TaskBoard {
       guard storage == nil, !state.closed else { return [] }
       return target.prepareSignals(in: &state)
     }
-    // User cancellation handlers can enqueue replacements. The cancellation
-    // command already precedes them, and no board lock is held here.
+    deliverCancellation(signals)
+    return Task { _ = try await reply.wait() }
+  }
+
+  /// User cancellation handlers can enqueue replacements. Reserve the command's
+  /// FIFO position and release the board lock before calling them.
+  private func deliverCancellation(_ signals: [TaskRuntime]) {
     for runtime in signals {
       runtime.handle?.cancel()
       runtime.worker?.cancel()
     }
-    return Task { _ = try await reply.wait() }
   }
 
   /// Queues cancellation of one registration.

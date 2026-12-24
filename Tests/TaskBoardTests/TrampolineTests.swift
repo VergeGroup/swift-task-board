@@ -66,6 +66,22 @@ struct TrampolineTests {
     #expect(try await successor.value == 2)
   }
 
+  @Test func aFailedReplacementLeavesSameKeyClosuresIntact() async throws {
+    let store = ReplacementStore(fail: true)
+    let board = try await TaskBoard.open(
+      schema: TaskSchema { Upload.self }, storage: store.storage,
+      schemaMismatchPolicy: .discard, runners: [])
+    try await board.insert(key: "file", task: Upload())
+    let original = board.task(key: "file") { 42 }
+    let replacement = board.task(key: "file", mode: .cancelExisting) { 0 }
+    await store.saving.wait()
+    #expect(!original.isCancelled)
+    await store.release.open()
+    await #expect(throws: Failure.disk) { try await replacement.value }
+    board.register(.init(id: "worker"))
+    #expect(try await original.value == 42)
+  }
+
   @Test func submissionsAndCancellationStayInOrderDuringAWrite() async throws {
     let store = ReplacementStore(fail: false)
     let board = try await TaskBoard.open(

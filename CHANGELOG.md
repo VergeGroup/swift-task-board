@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- On an in-memory board, `task` with `.cancelExisting` signals earlier same-key closures before returning. A cancelled closure waiting for its actor skips its body.
+
 ## 2.0.0 (2026-12-23)
 
 - **Breaking change** — `TaskBoard` keeps only unfinished work. Success and failure remove the node and checkpoint. Remove the `retention:` argument and replace `TaskBoard.retry(_:)` with retry logic inside the operation. The returned Swift task still delivers the original value or error.
