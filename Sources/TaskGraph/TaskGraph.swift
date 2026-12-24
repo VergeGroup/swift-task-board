@@ -6,7 +6,8 @@ import Foundation
 public struct TaskNodeID: Hashable, Codable, Sendable {
   public let rawValue: UUID
 
-  package init() {
+  /// Creates a fresh identity to pass to a board before submitting work.
+  public init() {
     rawValue = UUID()
   }
 }
@@ -61,6 +62,9 @@ public struct TaskGraph<Key, Work> {
   // Keep prerequisites before dependents for layout, composition and coding.
   // Compact removed IDs in batches so finishing a chain doesn't shift every item.
   private var order: [TaskNodeID] = []
+  // Only IDs still occupying a removed slot. Reusing one must append it once
+  // after its new prerequisites, even before the next batch compaction.
+  private var removedIDs: Set<TaskNodeID> = []
   private var entries: [TaskNodeID: Node] = [:]
   private var successors: [TaskNodeID: Set<TaskNodeID>] = [:]
 
@@ -159,6 +163,7 @@ public struct TaskGraph<Key, Work> {
   }
 
   private mutating func append(_ node: Node) {
+    if removedIDs.remove(node.id) != nil { order.removeAll { $0 == node.id } }
     entries[node.id] = node
     order.append(node.id)
     if node.isReady { readyIDs.insert(node.id) }
@@ -295,6 +300,9 @@ public struct TaskGraph<Key, Work> {
     readyIDs.formUnion(released)
     if entries.count <= order.count / 2 {
       order.removeAll { entries[$0] == nil }
+      removedIDs.removeAll()
+    } else {
+      removedIDs.insert(node.id)
     }
     return released
   }

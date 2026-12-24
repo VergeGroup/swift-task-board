@@ -214,10 +214,18 @@ extension TaskBoard {
         case .interrupted:
           try next.graph.release(claim)
         }
-        if writer != nil, board.graph[id]?.work.isPersistent == true, case .finished = resolution {
-          // Publish removal now. Keep the worker joinable by unregister and
-          // waitForAll until the outcome reaches the ordered writer.
+        if writer != nil, board.graph[id]?.work.isPersistent == true, case .finished(let result) = resolution {
+          // The operation has ended. Only the worker stays joinable through
+          // the final write. A storage failure cannot change the caller's result.
           publish(next)
+          let handle = state.withLock { state -> TaskHandle? in
+            guard case .running(let worker, let runner, let handle) = state.runtimes[id] else {
+              preconditionFailure("Lost the worker for a persistent task")
+            }
+            state.runtimes[id] = .running(worker: worker, runner: runner, handle: nil)
+            return handle
+          }
+          handle?.reply.finish(result)
           let reply = TaskReply()
           persist(next, reply: reply)
           return reply

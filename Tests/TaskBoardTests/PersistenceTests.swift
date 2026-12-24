@@ -46,7 +46,7 @@ struct PersistenceTests {
     let schema = TaskSchema { Transfer.self }
     let board = try await TaskBoard.open(
       schema: schema, storage: .file(at: file), schemaMismatchPolicy: .discard)
-    try await board.insert(key: "upload", task: Transfer())
+    board.task(key: "upload", task: Transfer())
     await board.waitForAll()
     #expect(board.graph.isEmpty)
     #expect(try await TaskBoardStorage.file(at: file).load()?.tasks.isEmpty == true)
@@ -63,7 +63,8 @@ struct PersistenceTests {
     let storage = TaskBoardStorage.inMemory()
     let board = try await TaskBoard.open(
       schema: schema, storage: storage, schemaMismatchPolicy: .discard)
-    let id = try await board.insert(key: "save", task: Interrupted())
+    let id = TaskNodeID()
+    board.task(id: id, key: "save", task: Interrupted())
     for await graph in board.graphs() {
       if case .persistent(let task) = graph[id]?.work,
         (task.value as? Interrupted)?.started == true { break }
@@ -89,9 +90,11 @@ struct PersistenceTests {
     let descendant = try plan.insert(key: "descendant", work: work, dependsOn: [successor])
     let ready = try plan.insert(key: "ready", work: work, dependsOn: [done])
     let source = try TaskBoard(graph: plan, schema: schema)
-    let cleanup = try await source.insert(
-      key: "cleanup", mode: .waitForExisting(query: .key("successor")), task: Publish())
+    let cleanup = TaskNodeID()
+    source.task(
+      id: cleanup, key: "cleanup", mode: .waitForExisting(query: .key("successor")), task: Publish())
 
+    try await source.flush()
     // Older writers stored terminal nodes and their original payloads.
     let data = try JSONEncoder().encode(source.snapshot())
     var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -133,8 +136,10 @@ struct PersistenceTests {
       Publish.self
     }
     let source = TaskBoard(schema: schema, runners: [])
-    try await source.insert(key: "obsolete", task: Transfer())
-    let retained = try await source.insert(key: "current", task: Publish())
+    source.task(key: "obsolete", task: Transfer())
+    let retained = TaskNodeID()
+    source.task(id: retained, key: "current", task: Publish())
+    try await source.flush()
     let store = Store()
     let board = try TaskBoard(
       restoring: source.snapshot(), schema: TaskSchema { Publish.self },
@@ -171,12 +176,17 @@ struct PersistenceTests {
       Transfer.self
     }
     let board = TaskBoard(schema: schema, runners: [])
-    let a = try await board.insert(key: "a", task: Publish())
-    let b = try await board.insert(key: "b", mode: .waitForExisting(query: .key("a"))) {}
-    let c = try await board.insert(
-      key: "c", mode: .waitForExisting(query: .key("b")), task: Transfer())
-    let d = try await board.insert(
-      key: "d", mode: .waitForExisting(query: .key("c")), assignee: "me", task: Publish())
+    let a = TaskNodeID()
+    board.task(id: a, key: "a", task: Publish())
+    let b = TaskNodeID()
+    board.task(id: b, key: "b", mode: .waitForExisting(query: .key("a"))) {}
+    let c = TaskNodeID()
+    board.task(
+      id: c, key: "c", mode: .waitForExisting(query: .key("b")), task: Transfer())
+    let d = TaskNodeID()
+    board.task(
+      id: d, key: "d", mode: .waitForExisting(query: .key("c")), assignee: "me", task: Publish())
+    try await board.flush()
     let snapshot = try board.snapshot()
     #expect(snapshot.tasks.map(\.id) == [a, c, d])
     #expect(snapshot.tasks[1].dependencies == [a])
@@ -202,7 +212,9 @@ struct PersistenceTests {
 
   @Test func migrationDecodesEveryRecordBeforeStart() async throws {
     let board = TaskBoard(schema: TaskSchema { Transfer.self }, runners: [])
-    let id = try await board.insert(key: "upload", task: Transfer())
+    let id = TaskNodeID()
+    board.task(id: id, key: "upload", task: Transfer())
+    try await board.flush()
     let snapshot = try board.snapshot()
     let migrated = TaskSchema(Transfer.self) { encoded in
       #expect(encoded.version == 1)
@@ -220,10 +232,11 @@ struct PersistenceTests {
   @Test func unregisteredTaskIsRejectedButExplicitOptOutRunsWithoutStorage() async throws {
     let board = TaskBoard()
     await #expect(throws: TaskBoardError.unregisteredType("transfer")) {
-      try await board.insert(key: "upload", task: Transfer())
+      try await board.task(key: "upload", task: Transfer()).value
     }
     #expect(board.graph.isEmpty)
-    let id = try await board.insert(key: "upload", task: AnyTransientTask(Transfer()))
+    let id = TaskNodeID()
+    board.task(id: id, key: "upload", task: AnyTransientTask(Transfer()))
     await board.waitForAll()
     #expect(board.graph[id] == nil)
     #expect(try board.snapshot().tasks.isEmpty)
@@ -254,13 +267,13 @@ struct PersistenceTests {
       schema: TaskSchema { Publish.self },
       storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
       schemaMismatchPolicy: .discard, runners: [])
-    try await withThrowingTaskGroup(of: Void.self) { group in
+    await withTaskGroup(of: Void.self) { group in
       for i in 1...24 {
-        group.addTask { try await board.insert(key: "\(i)", task: Publish()) }
+        group.addTask { board.task(key: "\(i)", task: Publish()) }
       }
-      try await group.waitForAll()
+      await group.waitForAll()
     }
-    try await board.insert(key: "transient") {}
+    board.task(key: "transient") {}
     try await board.flush()
     #expect(await store.snapshots.map { $0.tasks.count } == Array(1...24))
   }
@@ -289,7 +302,8 @@ struct PersistenceTests {
         try await store.save(snapshot)
       },
       schemaMismatchPolicy: .discard, runners: [.init(id: "runner") { log }])
-    let id = try await board.insert(key: "receipt", task: Receipt())
+    let id = TaskNodeID()
+    board.task(id: id, key: "receipt", task: Receipt())
     await saving.wait()
     #expect(board.graph[id]?.status == .pending)
     let transient = board.task(key: "refresh") { 1 }
@@ -308,7 +322,8 @@ struct PersistenceTests {
       schema: TaskSchema { Publish.self },
       storage: TaskBoardStorage(load: { nil }, save: { _ in throw Failure.disk }),
       schemaMismatchPolicy: .discard)
-    let id = try await board.insert(key: "publish", task: Publish())
+    let id = TaskNodeID()
+    board.task(id: id, key: "publish", task: Publish())
     await #expect(throws: Failure.disk) { try await board.flush() }
     #expect(board.graph[id]?.status == .pending)
     #expect(board.storageError != nil)
@@ -321,7 +336,7 @@ struct PersistenceTests {
       schema: TaskSchema { Publish.self },
       storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
       schemaMismatchPolicy: .discard)
-    try await board.insert(key: "post", task: Publish())
+    board.task(key: "post", task: Publish())
     await board.waitForAll()
     #expect(board.storageError != nil)
     #expect(board.graph.isEmpty)
@@ -339,8 +354,11 @@ struct PersistenceTests {
       storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
       schemaMismatchPolicy: .discard)
     await board.stop()
-    let a = try await board.insert(key: "a", task: Publish())
-    let b = try await board.insert(key: "a", mode: .waitForExisting, task: Publish())
+    let a = TaskNodeID()
+    board.task(id: a, key: "a", task: Publish())
+    let b = TaskNodeID()
+    board.task(id: b, key: "a", mode: .waitForExisting, task: Publish())
+    try await board.flush()
     board.start()
     for await graph in board.graphs() {
       if graph[a] == nil { break }
@@ -362,13 +380,15 @@ struct PersistenceTests {
       schema: TaskSchema { Interrupted.self },
       storage: TaskBoardStorage(load: { nil }, save: { try await store.save($0) }),
       schemaMismatchPolicy: .discard)
-    let id = try await board.insert(key: "a", task: Interrupted())
+    let id = TaskNodeID()
+    board.task(id: id, key: "a", task: Interrupted())
     for await graph in board.graphs() {
       if case .persistent(let task) = graph[id]?.work,
         (task.value as? Interrupted)?.started == true { break }
     }
-    let newID = try await board.insert(
-      key: "a", mode: .cancelExisting, assignee: "editor", task: Interrupted())
+    let newID = TaskNodeID()
+    board.task(
+      id: newID, key: "a", mode: .cancelExisting, assignee: "editor", task: Interrupted())
     for await graph in board.graphs() where graph[id] == nil { break }
     await board.unregister(TaskBoard.standardRunner.id)
     #expect(board.storageError != nil)
@@ -389,9 +409,12 @@ struct PersistenceTests {
       Publish.self
     }
     let board = TaskBoard(schema: schema, runners: [])
-    let first = try await board.insert(key: "send", task: Transfer())
-    let second = try await board.insert(
-      key: "send", mode: .waitForExisting, assignee: "editor", task: Publish())
+    let first = TaskNodeID()
+    board.task(id: first, key: "send", task: Transfer())
+    let second = TaskNodeID()
+    board.task(
+      id: second, key: "send", mode: .waitForExisting, assignee: "editor", task: Publish())
+    try await board.flush()
     let restored = try TaskBoard(
       restoring: board.snapshot(), schema: schema, schemaMismatchPolicy: .discard)
     restored.start()

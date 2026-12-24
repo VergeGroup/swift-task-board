@@ -135,6 +135,13 @@ public struct AnyTransientTask: Sendable {
 
   /// Wraps a closure as an in-memory operation.
   public init(_ perform: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void) {
+    self.init(returning: Void.self, perform)
+  }
+
+  init<Value: Sendable>(
+    returning: Value.Type,
+    _ perform: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Value
+  ) {
     operation = Operation(ClosureTask<Void>.self) { context, _ in try await perform(context) }
   }
 

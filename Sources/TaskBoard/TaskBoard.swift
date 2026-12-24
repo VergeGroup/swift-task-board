@@ -119,11 +119,11 @@ public final class TaskBoard: Sendable {
     state.withLock { $0.board }.active(query).count
   }
 
-  /// Whether this key has unfinished work, including closures `task` has just accepted.
+  /// Whether this key has unfinished work, including newly queued submissions.
   ///
   /// Use this for synchronous admission, such as disabling a button. Unlike `count`,
   /// it does not wait for a commit to include a submission or to exclude a cancelled
-  /// handle. A closure stops counting before its handle returns the result.
+  /// handle. A submission stops counting before its handle returns the result.
   public func isRunning(key: String) -> Bool {
     let (runtimes, board) = state.withLock { ($0.runtimes, $0.board) }
     return runtimes.values.contains { $0.queuedKey == key && !$0.isCancelled }
@@ -214,7 +214,7 @@ public final class TaskBoard: Sendable {
       let previous = state.board
       state.board = next
       if let worker {
-        // A stopped closure keeps its handle for the next attempt. Work without
+        // A stopped task keeps its handle for the next attempt. Work without
         // a caller owns no runtime resources between attempts.
         state.runtimes[worker] = state.runtimes[worker]?.handle.map(TaskRuntime.waiting)
       }

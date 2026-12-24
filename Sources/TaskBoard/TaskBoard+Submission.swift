@@ -1,78 +1,63 @@
 import TaskGraph
 
 extension TaskBoard {
-  /// Returns the ID once the graph accepts the task. On a durable board,
-  /// execution waits for persistence. Await `flush()` to confirm the save.
+  /// Submits resumable work and returns a Swift task for this process.
+  ///
+  /// Pass a fresh ID to address the graph node. Await the task's value for
+  /// admission or execution errors and `flush()` for durable confirmation.
+  /// Restoring a snapshot creates a new attempt without the original handle.
   @discardableResult
-  public func insert<T: PersistentTask>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, task: T
-  ) async throws -> TaskNodeID {
-    try await submit(key, mode, priority, assignee, .persistent(AnyPersistentTask(task)))
+  public func task<T: PersistentTask>(
+    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    priority: TaskPriority = .medium, assignee: RunnerID? = nil, task: T
+  ) -> Task<Void, Error> {
+    submit(id, key, mode, priority, assignee, .persistent(AnyPersistentTask(task)))
   }
 
-  /// Registers work for this board's lifetime.
+  /// Submits a transient value for the lifetime of this board.
   @discardableResult
-  public func insert<T: TransientTask>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, task: T
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee, task: AnyTransientTask(task))
+  public func task<T: TransientTask>(
+    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    priority: TaskPriority = .medium, assignee: RunnerID? = nil, task: T
+  ) -> Task<Void, Error> {
+    submit(id, key, mode, priority, assignee, .transient(AnyTransientTask(task)))
   }
 
-  /// Registers an erased operation with the requirements of its original type.
+  /// Submits erased work with its original dependencies and concurrency limit.
   @discardableResult
-  public func insert(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, task: AnyTransientTask
-  ) async throws -> TaskNodeID {
-    try await submit(key, mode, priority, assignee, .transient(task))
+  public func task(
+    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    priority: TaskPriority = .medium, assignee: RunnerID? = nil, task: AnyTransientTask
+  ) -> Task<Void, Error> {
+    submit(id, key, mode, priority, assignee, .transient(task))
   }
 
-  /// Registers a transient operation without a context parameter.
+  /// Submits a closure that can inspect its task ID and runner.
   @discardableResult
-  public func insert(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, operation: @escaping @Sendable () async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee, task: AnyTransientTask(operation))
-  }
-
-  /// Registers a transient closure that can access its claim.
-  @discardableResult
-  public func insert(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil,
-    operation: @escaping @Sendable (TaskExecutionContext<Void>) async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee,
-      task: AnyTransientTask(operation))
-  }
-
-  /// Registers a closure for a specific dependency type and returns its committed ID.
-  @discardableResult
-  public func insert<D: Sendable>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, dependencies: D.Type,
-    operation: @escaping @Sendable (D) async throws -> Void
-  ) async throws -> TaskNodeID {
-    try await insert(
-      key: key, mode: mode, priority: priority, assignee: assignee,
-      task: AnyTransientTask(dependencies: dependencies, operation))
+  public func task<Value: Sendable>(
+    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    priority: TaskPriority = .medium, assignee: RunnerID? = nil,
+    @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (TaskExecutionContext<Void>) async throws -> Value
+  ) -> Task<Value, Error> {
+    @Sendable func invoke(_ context: TaskExecutionContext<Void>, isolation: isolated (any Actor)?) async throws -> Value {
+      try Task.checkCancellation()
+      return try await operation(context)
+    }
+    let work = AnyTransientTask(returning: Value.self) { context in
+      try await invoke(context, isolation: operation.isolation)
+    }
+    return submit(id, key, mode, priority, assignee, .transient(work))
   }
 
   /// Accepts a closure synchronously and returns a handle for this submission.
   ///
   /// Await the handle's value for the result or the original admission
   /// or operation error. Cancelling the handle targets only this submission.
-  /// Use `insert` instead when you need a committed graph ID.
+  /// Pass `id:` to identify this submission in the graph.
   @discardableResult
   public func task<Value: Sendable>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil,
+    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    priority: TaskPriority = .medium, assignee: RunnerID? = nil,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) () async throws -> Value
   ) -> Task<Value, Error> {
     // Check on the original actor after any time spent waiting for it.
@@ -84,14 +69,14 @@ extension TaskBoard {
     let work = AnyTransientTask(returning: Value.self, dependencies: Void.self) { _ in
       try await invoke(isolation: operation.isolation)
     }
-    return submitClosure(key, mode, priority, assignee, work)
+    return submit(id, key, mode, priority, assignee, .transient(work))
   }
 
   /// Queues work immediately and waits for a runner that provides the requested type.
   @discardableResult
   public func task<D: Sendable, Value: Sendable>(
-    key: String, mode: Mode = .concurrent, priority: TaskPriority = .medium,
-    assignee: RunnerID? = nil, dependencies: D.Type,
+    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    priority: TaskPriority = .medium, assignee: RunnerID? = nil, dependencies: D.Type,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (D) async throws -> Value
   ) -> Task<Value, Error> {
     @Sendable func invoke(_ value: D, isolation: isolated (any Actor)?) async throws -> Value {
@@ -101,23 +86,27 @@ extension TaskBoard {
     let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
       try await invoke(value, isolation: operation.isolation)
     }
-    return submitClosure(key, mode, priority, assignee, work)
+    return submit(id, key, mode, priority, assignee, .transient(work))
   }
 
-  private func submitClosure<Value: Sendable>(
-    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: RunnerID?, _ work: AnyTransientTask
+  /// Validate before reserving cancellation. A rejected replacement must
+  /// leave the original registration and its handle untouched.
+  private func submit<Value: Sendable>(
+    _ id: TaskNodeID, _ key: String, _ mode: Mode, _ priority: TaskPriority,
+    _ assignee: RunnerID?, _ work: ExecutableTask
   ) -> Task<Value, Error> {
-    let id = TaskNodeID()
+    do { try schema.validate(work) }
+    catch { return Task { throw error } }
     let reply = TaskReply()
     let task = Task<Value, Error>(priority: priority) { [weak self] in
       try await withTaskCancellationHandler {
         let result = try await reply.wait()
         guard let value = result as? Value else {
-          preconditionFailure("The result must belong to the submitted closure.")
+          preconditionFailure("The result must belong to the submitted task.")
         }
         return value
       } onCancel: { [weak self] in
-        self?.cancelHandle(id)
+        self?.cancelHandle(id, reply: reply)
       }
     }
     let handle = TaskHandle(
@@ -128,7 +117,7 @@ extension TaskBoard {
         guard state.withLock({ $0.runtimes[id]?.shouldAdmit == true }) else {
           throw CancellationError()
         }
-        try admit(id, key, mode, priority, assignee, .transient(work))
+        try admit(id, key, mode, priority, assignee, work)
         state.withLock { $0.runtimes[id]?.markCommitted() }
       } catch {
         state.withLock { $0.runtimes[id] = nil }
@@ -141,37 +130,22 @@ extension TaskBoard {
     }
     // Publish the queued handle and reserve its FIFO position together. A
     // concurrent cancellation must never observe one without the other.
-    let signals = state.withLock { state -> [TaskRuntime]? in
-      guard !state.closed else { return nil }
+    let reservation = state.withLock { state -> Result<[TaskRuntime], TaskBoardError> in
+      guard !state.closed else { return .failure(.closed) }
+      guard state.runtimes[id] == nil, state.board.graph[id] == nil else {
+        return .failure(.duplicateID(id))
+      }
       let signals = mode.cancelsSameKey
         ? CancellationTarget.key(key).prepareSignals(in: &state) : []
       state.runtimes[id] = .queued(key: key, handle: handle)
       trampoline.enqueue(command)
-      return signals
+      return .success(signals)
     }
-    if let signals {
-      deliverCancellation(signals)
-    } else {
-      reply.finish(.failure(TaskBoardError.closed))
+    switch reservation {
+    case .success(let signals): deliverCancellation(signals)
+    case .failure(let error): reply.finish(.failure(error))
     }
     return task
-  }
-
-  private func submit(
-    _ key: String, _ mode: Mode, _ priority: TaskPriority, _ assignee: RunnerID?, _ work: ExecutableTask
-  ) async throws -> TaskNodeID {
-    try schema.validate(work)
-    let cancelled = TaskLock(false)
-    return try await withTaskCancellationHandler {
-      try await trampoline.perform { [self] in
-        guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
-        let id = TaskNodeID()
-        try admit(id, key, mode, priority, assignee, work)
-        return id
-      }
-    } onCancel: {
-      cancelled.withLock { $0 = true }
-    }
   }
 
   /// Evaluate the mode once against the latest graph, including unsaved edits.
@@ -197,7 +171,7 @@ extension TaskBoard {
 
   /// Cancels all pending and running operations.
   ///
-  /// Signals closures submitted with `task` before returning, even during a save.
+  /// Signals work submitted with `task` before returning, even during a save.
   /// Await the value to check the storage write.
   @discardableResult
   public func cancelAll() -> Task<Void, Error> {
@@ -206,7 +180,7 @@ extension TaskBoard {
 
   /// Cancels pending and running operations with this key.
   ///
-  /// Signals closures submitted with `task` before returning, even during a save.
+  /// Signals work submitted with `task` before returning, even during a save.
   @discardableResult
   public func cancel(key: String) -> Task<Void, Error> {
     cancel(target: .key(key))
@@ -220,7 +194,7 @@ extension TaskBoard {
   }
 
   /// A general query needs committed nodes and may invoke user code. Only
-  /// the key and all-task conveniences can match a closure before admission.
+  /// the key and all-task conveniences can match a task before admission.
   private enum CancellationTarget: Sendable {
     case all
     case key(String)
@@ -243,7 +217,7 @@ extension TaskBoard {
           let key = runtime.queuedKey ?? state.board.activeKey(for: id)
         else { continue }
         if case .key(let target) = self, target != key { continue }
-        state.runtimes[id]?.scheduleCancellation(key: key)
+        state.runtimes[id]?.scheduleCancellation()
         signals.append(runtime)
       }
       return signals
@@ -289,17 +263,19 @@ extension TaskBoard {
     cancel(query: .matching { $0.id == id })
   }
 
-  /// Every handle belongs to a transient node. Removing it forwards exactly
-  /// the same edges as snapshot projection, even while durable writes are paused.
-  private func cancelHandle(_ id: TaskNodeID) {
+  /// A late cancellation belongs to this handle only. The caller may have
+  /// already reused its node ID for another registration.
+  private func cancelHandle(_ id: TaskNodeID, reply: TaskReply) {
     trampoline.enqueue { [self] in
-      guard var next = state.withLock({ $0.runtimes[id]?.handle == nil ? nil : $0.board }),
+      guard var next = state.withLock({ $0.runtimes[id]?.handle?.reply === reply ? $0.board : nil }),
         !next.cancelling.contains(id)
       else { return }
+      let durable = next.graph[id]?.work.isPersistent == true
       do { try next.cancel([id]) }
       catch { preconditionFailure("Lost task handle: \(error)") }
       publish(next)
       notifyCancellation([id])
+      if durable { persist(next) }
     }
   }
 
@@ -307,7 +283,10 @@ extension TaskBoard {
   /// reply until cleanup finishes. A pending task can resolve immediately.
   private func notifyCancellation(_ ids: Set<TaskNodeID>) {
     for id in ids {
+      // A restored node may have had no runtime. Its former ID could
+      // already be queued for a new submission after graph publication.
       let runtime = state.withLock { $0.runtimes[id] }
+      guard runtime?.queuedKey == nil else { continue }
       runtime?.handle?.cancel()
       if let worker = runtime?.worker {
         worker.cancel()
@@ -318,7 +297,10 @@ extension TaskBoard {
   }
 
   func finishHandle(_ id: TaskNodeID, _ result: Result<any Sendable, Error>) {
-    let runtime = state.withLock { $0.runtimes.removeValue(forKey: id) }
+    let runtime = state.withLock { state -> TaskRuntime? in
+      guard state.runtimes[id]?.queuedKey == nil else { return nil }
+      return state.runtimes.removeValue(forKey: id)
+    }
     runtime?.handle?.reply.finish(result)
   }
 

@@ -61,16 +61,14 @@ struct RunnerDependenciesTests {
     #expect(!other.dependencies.contains(Upload.Dependencies.self))
 
     let board = TaskBoard(runners: [other])
-    let refresh = try await board.insert(key: "refresh", task: Refresh())
-    let report = try await board.insert(key: "report", dependencies: Log.self) { log in
+    let refresh = TaskNodeID()
+    board.task(id: refresh, key: "refresh", task: Refresh())
+    let report = TaskNodeID()
+    board.task(id: report, key: "report", dependencies: Log.self) { log in
       await log.append("report")
     }
-    let plain = try await board.insert(key: "plain") { context in
-      #expect(context.runnerID == "other")
-    }
-    for await graph in board.graphs() {
-      if graph[plain] == nil { break }
-    }
+    let plain = board.task(key: "plain") { context in context.runnerID }
+    #expect(try await plain.value == "other")
     #expect(board.graph[refresh]?.status == .pending)
     #expect(board.graph[report]?.status == .pending)
     #expect(await log.entries.isEmpty)
@@ -92,11 +90,13 @@ struct RunnerDependenciesTests {
     let log = Log()
     let dependencies = Upload.Dependencies(log: log, session: "session")
     let board = TaskBoard()
-    let id = try await board.insert(
-      key: "refresh", assignee: "selected", task: AnyTransientTask(Refresh()))
+    let id = TaskNodeID()
+    board.task(
+      id: id, key: "refresh", assignee: "selected", task: AnyTransientTask(Refresh()))
     let selected = TaskRunner(id: "selected") { dependencies }
     board.register(TaskRunner(id: "other") { dependencies })
     board.register(selected, matching: .key("different"))
+    try await board.flush()
     #expect(board.graph[id]?.status == .pending)
     #expect(!board.register(selected))
     await board.unregister(selected.id)
@@ -130,7 +130,9 @@ struct RunnerDependenciesTests {
     let schema = TaskSchema { Upload.self }
     let original = try await TaskBoard.open(
       schema: schema, storage: storage, schemaMismatchPolicy: .discard)
-    let id = try await original.insert(key: "upload", task: Upload())
+    let id = TaskNodeID()
+    original.task(id: id, key: "upload", task: Upload())
+    try await original.flush()
     #expect(original.graph[id]?.status == .pending)
     let first = Log()
     original.register(TaskRunner(id: "first") {
@@ -162,7 +164,9 @@ struct RunnerDependenciesTests {
   @Test func transientOptOutKeepsRequirementsAndRebindsItsInMemoryCheckpoint() async throws {
     let log = Log()
     let board = TaskBoard()
-    let id = try await board.insert(key: "upload", task: AnyTransientTask(Upload()))
+    let id = TaskNodeID()
+    let upload = board.task(id: id, key: "upload", task: AnyTransientTask(Upload()))
+    try await board.flush()
     #expect(board.graph[id]?.status == .pending)
     board.register(TaskRunner(id: "worker") {
       Upload.Dependencies(log: log, session: "v1")
@@ -176,6 +180,7 @@ struct RunnerDependenciesTests {
       Upload.Dependencies(log: log, session: "v2")
     })
     board.start()
+    try await upload.value
     await board.waitForAll()
     #expect(board.graph[id] == nil)
     #expect(await log.entries == ["worker:v1:0", "worker:v2:1"])
@@ -192,7 +197,8 @@ struct RunnerDependenciesTests {
         Upload.Dependencies(log: log, session: "temporary")
       })
     }
-    let id = try await board.insert(key: "upload", task: Upload())
+    let id = TaskNodeID()
+    board.task(id: id, key: "upload", task: Upload())
     await service?.checkpoint.wait()
     await board.stop()
     let retained = board.graph

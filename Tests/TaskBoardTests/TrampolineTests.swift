@@ -37,6 +37,20 @@ struct TrampolineTests {
     }
   }
 
+  @Test func persistentHandleReturnsBeforeTheOutcomeWriteFinishes() async throws {
+    let store = ReplacementStore(fail: true)
+    let board = try await TaskBoard.open(
+      schema: TaskSchema { Upload.self }, storage: store.storage, schemaMismatchPolicy: .discard)
+    let job = board.task(key: "upload", task: Upload())
+    await store.saving.wait()
+    try await job.value
+    #expect(board.graph.isEmpty)
+    await store.release.open()
+    await board.waitForAll()
+    #expect(board.storageError != nil)
+    try await job.value
+  }
+
   @Test func releasingTheBoardCancelsOtherWorkDuringAnOutcomeWrite() async throws {
     let store = ReplacementStore(fail: false)
     var board: TaskBoard? = try await TaskBoard.open(
@@ -52,7 +66,7 @@ struct TrampolineTests {
     })
     await started.wait()
     let waiting = try #require(board?.task(key: "waiting", dependencies: String.self) { _ in 42 })
-    try await board?.insert(key: "file", task: Upload())
+    board?.task(key: "file", task: Upload())
     await store.saving.wait()
     board = nil
     await stopped.wait()
@@ -67,13 +81,16 @@ struct TrampolineTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
       schemaMismatchPolicy: .discard, runners: [])
-    let original = try await board.insert(key: "file", task: Upload())
+    let original = TaskNodeID()
+    board.task(id: original, key: "file", task: Upload())
     let replacement = board.task(key: "file", mode: .cancelExisting) { 0 }
     await store.saving.wait()
 
     let duplicate = board.task(key: "file", mode: .discardIfBusy) { 1 }
-    let successor = try await board.insert(key: "file", mode: .waitForExisting) {}
+    let successor = TaskNodeID()
+    board.task(id: successor, key: "file", mode: .waitForExisting) {}
     await #expect(throws: CancellationError.self) { try await duplicate.value }
+    for await graph in board.graphs() where graph[successor] != nil { break }
     #expect(board.graph[original] == nil)
     #expect(try board.snapshot().tasks.isEmpty)
     #expect(board.count() == 2)
@@ -96,7 +113,7 @@ struct TrampolineTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
       schemaMismatchPolicy: .discard, runners: [])
-    try await board.insert(key: "file", task: Upload())
+    board.task(key: "file", task: Upload())
     let original = board.task(key: "file") { 42 }
     let replacement = board.task(key: "file", mode: .cancelExisting) { 0 }
     #expect(original.isCancelled)
@@ -113,7 +130,8 @@ struct TrampolineTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
       schemaMismatchPolicy: .discard, runners: [])
-    let original = try await board.insert(key: "file", task: Upload())
+    let original = TaskNodeID()
+    board.task(id: original, key: "file", task: Upload())
     let replacement = board.task(key: "file", mode: .cancelExisting) { "replacement" }
     await store.saving.wait()
     let first = board.task(key: "preview") { "first" }
@@ -138,7 +156,8 @@ struct TrampolineTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
       schemaMismatchPolicy: .discard, runners: [])
-    let id = try await board.insert(key: "file", task: Upload())
+    let id = TaskNodeID()
+    board.task(id: id, key: "file", task: Upload())
     let cancellation = board.cancel(key: "file")
     await store.saving.wait()
     #expect(board.graph[id] == nil)
@@ -174,7 +193,8 @@ struct TrampolineTests {
       storage: TaskBoardStorage(load: { nil }, save: { _ in await callback.save() }),
       schemaMismatchPolicy: .discard, runners: [])
     await callback.attach(board)
-    let file = try await board.insert(key: "file", task: Upload())
+    let file = TaskNodeID()
+    board.task(id: file, key: "file", task: Upload())
     try await board.flush()
     let audit = try #require(await callback.queued)
     try await board.flush()
@@ -188,7 +208,7 @@ struct TrampolineTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Upload.self }, storage: store.storage,
       schemaMismatchPolicy: .discard, runners: [])
-    try await board.insert(key: "file", task: Upload())
+    board.task(key: "file", task: Upload())
     let first = board.task(key: "file", mode: .cancelExisting) { 1 }
     await store.saving.wait()
     let cancelled = board.task(key: "file", mode: .cancelExisting) { 2 }

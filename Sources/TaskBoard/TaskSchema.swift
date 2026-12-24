@@ -34,6 +34,8 @@ public struct TaskRestorationFailure: Sendable {
 public enum TaskBoardError: Error, Equatable {
   case unregisteredType(String)
   case unsupportedVersion(String, Int)
+  /// A queued, running or restored registration already owns this ID.
+  case duplicateID(TaskNodeID)
   case invalidConcurrencyLimit
   case unsupportedSnapshotVersion(Int)
   case closed

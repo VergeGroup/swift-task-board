@@ -50,13 +50,16 @@ struct ExecutionTests {
       TaskRunner(id: "c") { trace },
     ])
     for i in 1...3 {
-      try await board.insert(key: "\(i)", task: Limited(name: "\(i)"))
+      board.task(key: "\(i)", task: Limited(name: "\(i)"))
     }
+    try await board.flush()
     try await eventually { await trace.waiting.count == 2 }
     #expect(board.graph.count(matching: .running) == 2)
     #expect(board.graph.count(matching: .ready) == 1)
-    await trace.resume("1")
-    try await eventually { await trace.events.contains("3") }
+    // Independent submissions can become ready together in any order.
+    let running = try #require(await trace.waiting.keys.first)
+    await trace.resume(running)
+    try await eventually { await trace.events.count == 3 }
     await trace.resumeAll()
     await board.waitForAll()
     #expect(await trace.events.sorted() == ["1", "2", "3"])
@@ -66,19 +69,23 @@ struct ExecutionTests {
   @Test func submissionOrderSurvivesFailureAndRejectsBusyWork() async throws {
     let trace = Trace()
     let board = TaskBoard()
-    let first = try await board.insert(key: "upload") {
+    let first = TaskNodeID()
+    board.task(id: first, key: "upload") {
       await trace.hold("first")
       throw Failure.offline
     }
     try await eventually { await trace.waiting["first"] != nil }
-    let next = try await board.insert(key: "export", mode: .waitForExisting(query: .key("upload"))) {
+    let next = TaskNodeID()
+    board.task(id: next, key: "export", mode: .waitForExisting(query: .key("upload"))) {
       await trace.record("export")
     }
+    try await board.flush()
     #expect(board.graph[next]?.dependencies == [first])
     await #expect(throws: CancellationError.self) {
-      try await board.insert(key: "export", mode: .discardIfBusy) { Issue.record("duplicate") }
+      try await board.task(key: "export", mode: .discardIfBusy) { Issue.record("duplicate") }.value
     }
-    let later = try await board.insert(key: "upload") { await trace.hold("later") }
+    let later = TaskNodeID()
+    board.task(id: later, key: "upload") { await trace.hold("later") }
     try await eventually { await trace.waiting["later"] != nil }
     await trace.resume("first")
     try await eventually { board.graph[next] == nil }
@@ -92,18 +99,21 @@ struct ExecutionTests {
   @Test func cancellationWaitsForCleanupAndSkipsQueuedWork() async throws {
     let trace = Trace()
     let board = TaskBoard()
-    let active = try await board.insert(key: "a") {
+    let active = TaskNodeID()
+    board.task(id: active, key: "a") {
       await trace.hold("active")
       try Task.checkCancellation()
     }
     try await eventually { await trace.waiting["active"] != nil }
-    let pending = try await board.insert(key: "a", mode: .waitForExisting) {
+    let pending = TaskNodeID()
+    board.task(id: pending, key: "a", mode: .waitForExisting) {
       Issue.record("Cancelled before invocation")
     }
-    let after = try await board.insert(key: "b", mode: .waitForExisting(query: .key("a"))) {
+    let after = TaskNodeID()
+    board.task(id: after, key: "b", mode: .waitForExisting(query: .key("a"))) {
       await trace.record("after")
     }
-    try await board.insert(key: "a", mode: .cancelExisting) { await trace.record("replacement") }
+    board.task(key: "a", mode: .cancelExisting) { await trace.record("replacement") }
     try await eventually { await trace.events.contains("replacement") }
     #expect(board.graph[pending] == nil)
     #expect(board.graph[after]?.isReady == false)
@@ -169,13 +179,15 @@ struct ExecutionTests {
       else { try await board.cancel(first).value }
     }
     await cleaning.wait()
+    try await board.flush()
     #expect(board.graph[next]?.dependencies == [first])
     #expect(await trace.events.isEmpty)
     await release.open()
     try await interrupt.value
     if stopBoard {
       #expect(board.graph[first]?.status == .pending)
-      #expect(board.graph[next]?.dependencies == [first])
+      try await board.flush()
+    #expect(board.graph[next]?.dependencies == [first])
       try await board.complete(first, by: "editor")
       board.start()
     }
@@ -208,19 +220,22 @@ struct ExecutionTests {
     let trace = Trace()
     board.register(.init(id: "bot"), matching: .key("auto"))
     await board.stop()
-    let manual = try await board.insert(key: "manual") { Issue.record("Should remain pending") }
+    let manual = TaskNodeID()
+    board.task(id: manual, key: "manual") { Issue.record("Should remain pending") }
     let mode = TaskBoard.Mode { submission in
       submission.waitFor(query: .key("manual"))
       submission.enqueue()
     }
-    let auto = try await board.insert(key: "auto", mode: mode) { await trace.record("auto") }
+    let auto = TaskNodeID()
+    board.task(id: auto, key: "auto", mode: mode) { await trace.record("auto") }
     board.start()
+    try await board.flush()
     #expect(board.graph[auto]?.dependencies == [manual])
     try await board.cancel(manual).value
     await board.waitForAll()
     #expect(await trace.events == ["auto"])
     try await board.shutdown()
-    await #expect(throws: TaskBoardError.closed) { try await board.insert(key: "late") {} }
+    await #expect(throws: TaskBoardError.closed) { try await board.task(key: "late") {}.value }
   }
 
   @Test func drainWaitsForEveryAttemptAndLeavesOtherRunnersAvailable() async throws {
@@ -228,19 +243,23 @@ struct ExecutionTests {
     let runner = TaskRunner(id: "primary", maxConcurrentTasks: 2) { trace }
     let board = TaskBoard(runners: [runner])
     #expect(board.runnerStatus(runner.id) == .active)
-    let first = try await board.insert(key: "one", dependencies: Trace.self) { trace in
+    let first = TaskNodeID()
+    board.task(id: first, key: "one", dependencies: Trace.self) { trace in
       await trace.hold("one")
       try Task.checkCancellation()
     }
-    let second = try await board.insert(key: "two", dependencies: Trace.self) { trace in
+    let second = TaskNodeID()
+    board.task(id: second, key: "two", dependencies: Trace.self) { trace in
       await trace.hold("two")
       try Task.checkCancellation()
       throw Failure.offline
     }
     try await eventually { await trace.waiting.count == 2 }
-    let queued = try await board.insert(key: "queued", dependencies: Trace.self) { trace in
+    let queued = TaskNodeID()
+    board.task(id: queued, key: "queued", dependencies: Trace.self) { trace in
       await trace.record("queued")
     }
+    try await board.flush()
     #expect(board.graph[queued]?.status == .pending)
 
     let drain = Task { await board.unregister(runner.id) }
@@ -257,7 +276,8 @@ struct ExecutionTests {
     #expect(board.runnerStatus(runner.id) == .draining)
     #expect(board.count(query: .running) == 1)
 
-    let reserved = try await board.insert(key: "reserved", assignee: runner.id) {}
+    let reserved = TaskNodeID()
+    board.task(id: reserved, key: "reserved", assignee: runner.id) {}
     board.register(TaskRunner(id: "secondary") { trace })
     try await eventually { board.graph[queued] == nil }
     #expect(board.graph[reserved]?.status == .pending)
@@ -276,7 +296,8 @@ struct ExecutionTests {
   @Test func explicitCancellationStillWaitsForWorkerCleanupDuringDrain() async throws {
     let board = TaskBoard(runners: [.init(id: "worker")])
     let trace = Trace()
-    let id = try await board.insert(key: "send") {
+    let id = TaskNodeID()
+    board.task(id: id, key: "send") {
       await trace.hold("sending")
       #expect(Task.isCancelled)
       try Task.checkCancellation()
@@ -307,7 +328,8 @@ struct ExecutionTests {
     let board = try await TaskBoard.open(
       schema: TaskSchema { Record.self }, storage: storage, schemaMismatchPolicy: .discard,
       runners: [.init(id: "worker")])
-    let id = try await board.insert(key: "record", task: Record())
+    let id = TaskNodeID()
+    board.task(id: id, key: "record", task: Record())
     try await eventually { await trace.waiting["saving"] != nil }
     let drain = Task { await board.unregister("worker") }
     try await eventually { board.runnerStatus("worker") == .draining }
@@ -321,7 +343,8 @@ struct ExecutionTests {
   @Test func shutdownJoinsAnOutstandingDrainAndReleasesTheClaim() async throws {
     let board = TaskBoard(runners: [.init(id: "worker")])
     let trace = Trace()
-    let id = try await board.insert(key: "long") {
+    let id = TaskNodeID()
+    board.task(id: id, key: "long") {
       await trace.record("started")
       try await Task.sleep(for: .seconds(60))
     }
