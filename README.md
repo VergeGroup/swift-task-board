@@ -56,7 +56,7 @@ For the full editor, try [TaskGraphBoard](Examples/TaskGraphBoard). Open the exa
 
 **Upgrading from 1.x?** Review the [2.0.0 changes](CHANGELOG.md#200-2026-12-23) before opening a saved board. Tasks previously blocked by a failed predecessor can now run.
 
-Use Swift 6.0 or later. The library targets macOS 13, iOS 16, tvOS 16, watchOS 10 and visionOS 1 or later. The macOS example requires macOS 14. The package has no external dependencies.
+Use Swift 6.4 or later. The library targets macOS 13, iOS 16, tvOS 16, watchOS 10 and visionOS 1 or later. The macOS example requires macOS 14. The package has no external dependencies.
 
 ```swift
 // Package dependencies

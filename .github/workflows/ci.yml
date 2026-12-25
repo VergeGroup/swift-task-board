@@ -12,7 +12,7 @@ permissions:
 jobs:
   macos:
     name: macOS and TaskGraphBoard
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -31,9 +31,9 @@ jobs:
           done
 
   linux:
-    name: Linux / Swift 6.0
+    name: Linux / Swift 6.4
     runs-on: ubuntu-24.04
-    container: swift:6.0-jammy
+    container: swift:6.4-jammy
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

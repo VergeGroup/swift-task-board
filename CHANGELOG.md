@@ -2,6 +2,7 @@
 
 ## 3.0.0 (2026-12-25)
 
+- **Toolchain requirement** — The libraries and examples now require Swift 6.4 or later. Minimum OS versions are unchanged.
 - **Breaking change** — Replace `TaskBoard.insert` with `board.task` for both closures and value tasks. Await the returned Swift task for admission or execution errors. When graph identity matters, create a `TaskNodeID()` and pass it as `id:`. The lower-level `GraphBoard.insert` and `TaskGraph.insert` remain available.
 - **Persistence behavior change** — `assign` and `complete` return when the graph changes. Await `flush()` for durable confirmation. A failed save preserves graph edits and pauses new persistent starts. Retry `flush()` without resubmitting work.
 - The board signals cancellation before saving. Await the cancellation handle to confirm persistence. Eligible transient tasks can run during a suspended or failed write.
