@@ -39,12 +39,8 @@ extension TaskBoard {
     priority: TaskPriority = .medium, assignee: RunnerID? = nil,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (TaskExecutionContext<Void>) async throws -> Value
   ) -> Task<Value, Error> {
-    @Sendable func invoke(_ context: TaskExecutionContext<Void>, isolation: isolated (any Actor)?) async throws -> Value {
-      try Task.checkCancellation()
-      return try await operation(context)
-    }
     let work = AnyTransientTask(returning: Value.self) { context in
-      try await invoke(context, isolation: operation.isolation)
+      try await Self.invoke(operation, context, isolation: operation.isolation)
     }
     return submit(id, key, mode, priority, assignee, .transient(work))
   }
@@ -60,14 +56,8 @@ extension TaskBoard {
     priority: TaskPriority = .medium, assignee: RunnerID? = nil,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) () async throws -> Value
   ) -> Task<Value, Error> {
-    // Check on the original actor after any time spent waiting for it.
-    // The worker's earlier check cannot see a replacement during that hop.
-    @Sendable func invoke(isolation: isolated (any Actor)?) async throws -> Value {
-      try Task.checkCancellation()
-      return try await operation()
-    }
     let work = AnyTransientTask(returning: Value.self, dependencies: Void.self) { _ in
-      try await invoke(isolation: operation.isolation)
+      try await Self.invoke(operation, isolation: operation.isolation)
     }
     return submit(id, key, mode, priority, assignee, .transient(work))
   }
@@ -79,14 +69,29 @@ extension TaskBoard {
     priority: TaskPriority = .medium, assignee: RunnerID? = nil, dependencies: D.Type,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (D) async throws -> Value
   ) -> Task<Value, Error> {
-    @Sendable func invoke(_ value: D, isolation: isolated (any Actor)?) async throws -> Value {
-      try Task.checkCancellation()
-      return try await operation(value)
-    }
     let work = AnyTransientTask(returning: Value.self, dependencies: dependencies) { value in
-      try await invoke(value, isolation: operation.isolation)
+      try await Self.invoke(operation, value, isolation: operation.isolation)
     }
     return submit(id, key, mode, priority, assignee, .transient(work))
+  }
+
+  /// Check on the original actor after any time spent waiting for it.
+  /// The worker's earlier check cannot see a replacement during that hop.
+  private static func invoke<Value: Sendable>(
+    _ operation: @Sendable @isolated(any) () async throws -> Value,
+    isolation: isolated (any Actor)?
+  ) async throws -> Value {
+    try Task.checkCancellation()
+    return try await operation()
+  }
+
+  /// Context and dependency closures share the same actor entry point.
+  private static func invoke<Input: Sendable, Value: Sendable>(
+    _ operation: @Sendable @isolated(any) (Input) async throws -> Value,
+    _ input: Input, isolation: isolated (any Actor)?
+  ) async throws -> Value {
+    try Task.checkCancellation()
+    return try await operation(input)
   }
 
   /// Validate before reserving cancellation. A rejected replacement must
