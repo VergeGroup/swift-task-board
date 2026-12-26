@@ -128,6 +128,33 @@ The last three modes match the same string key by default. Supply a query to sel
 
 Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")` to finish a ready task manually. A closure that returns a non-Void value must run to supply its result. Both people and automated runners use `RunnerID` from `TaskGraph`. The default runner accepts unreserved work with no runtime dependencies. Start with `TaskBoard(runners: [])` to control every assignment yourself.
 
+### What does a task inherit?
+
+`board.task` returns a Swift task that you can await or cancel. The board runs the operation in a separate worker created with `Task.detached`. The worker still respects the closure's actor isolation.
+
+| Context | Behavior of `board.task` |
+| --- | --- |
+| Actor isolation | An inline closure can inherit the caller's actor. For example, a closure submitted from `@MainActor` can update UI state directly. Use `@concurrent` to run the closure on the concurrent executor. |
+| Priority | The worker starts with the requested `priority:` (default `.medium`). Pass `priority: Task.currentPriority` to use the caller's current priority. |
+| Task-local values | The worker does not inherit the caller's `@TaskLocal` bindings. Read values such as a request ID before submission and capture them explicitly. |
+| Cancellation | Cancelling the submitting task does not automatically cancel the work. Call `job.cancel()` on the returned handle to cancel that submission. |
+
+`mode: .concurrent` allows submissions to overlap. `@concurrent` controls where the closure runs. You can combine it with any mode, including `.cancelExisting`.
+
+```swift
+import TaskBoard
+
+@MainActor
+func rankedScores(_ scores: [Int], on board: TaskBoard) async throws -> [Int] {
+  let job = board.task(key: "rank", mode: .cancelExisting) { @concurrent in
+    scores.sorted(by: >)
+  }
+  return try await job.value
+}
+```
+
+For [resumable work](#resume-from-a-checkpoint), store inputs that must survive a restart in the `PersistentTask` value. A [runner](#provide-dependencies-with-a-taskrunner) supplies runtime dependencies for each attempt.
+
 ### Order work across tasks
 
 Each edge in a plan submitted to `TaskBoard` means “wait until this task ends.” A successor can run after its predecessors succeed, fail or finish cancellation cleanup. A stopped attempt stays pending and keeps its place. Pass a plan to `try TaskBoard(graph: plan, schema: schema)`, then call `board.start()`. The [interactive preview](Sources/TaskBoard/TaskBoardPreview.swift) demonstrates this path.
@@ -253,6 +280,8 @@ Opening the same file on a later launch automatically starts eligible pending ta
 ### Migrating from ConcurrencyTaskManager
 
 Keep your existing manager and add the board one feature at a time. The [migration guide and tested example](Examples/TaskManagerMigration) show how to queue new uploads while previous operations finish. Both explicit edges and `.waitForExisting` wait for termination on `TaskBoard`.
+
+If you used `taskDetached` to run work off the caller's actor, use `board.task` with an [`@concurrent` closure](#what-does-a-task-inherit). To keep the old manager's default priority, pass `priority: .userInitiated`.
 
 ## Run a worker and finish a review
 
