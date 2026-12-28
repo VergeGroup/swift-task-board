@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.0.0 (2026-12-29)
+
+- **Breaking change** — `TaskBoard.Graph` now uses `TaskKey`, as do submission modes and node predicates. String overloads preserve literal root keys for submission, lookup, cancellation and plan construction. Use `.descendants(of:)` to select a subtree excluding its root.
+- **Snapshot version 2** — New snapshots preserve component boundaries. Version 1 strings restore as single root keys. Older releases cannot load version 2.
+
 ## 3.0.0 (2026-12-25)
 
 - **Toolchain requirement** — The libraries and examples now require Swift 6.4 or later. Minimum OS versions are unchanged.

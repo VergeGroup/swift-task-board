@@ -38,6 +38,8 @@ public enum TaskBoardError: Error, Equatable {
   case duplicateID(TaskNodeID)
   case invalidConcurrencyLimit
   case unsupportedSnapshotVersion(Int)
+  /// A snapshot contains a malformed key for this node.
+  case invalidSnapshotKey(TaskNodeID)
   case closed
 }
 

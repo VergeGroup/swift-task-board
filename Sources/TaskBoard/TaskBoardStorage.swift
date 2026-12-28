@@ -6,12 +6,15 @@ import TaskGraph
 /// Records contain only unfinished work, in topological order. A running
 /// attempt is stored as pending so restoration never reuses a previous claim.
 public struct TaskBoardSnapshot: Codable, Sendable, Equatable {
+  static let currentVersion = 2
+
   public let version: Int
   public let tasks: [Record]
 
   /// One saved checkpoint and the prerequisites that still describe its plan.
   public struct Record: Codable, Sendable, Identifiable, Equatable {
     public let id: TaskNodeID
+    /// A literal key in version 1, or the encoded TaskKey string in version 2.
     public let key: String
     public let task: EncodedTask
     public let dependencies: Set<TaskNodeID>
@@ -113,13 +116,13 @@ struct BoardState: Sendable {
         continue
       }
       tasks.append(.init(
-        id: node.id, key: node.key, task: try task.encode(), dependencies: dependencies,
+        id: node.id, key: node.key.encodedValue, task: try task.encode(), dependencies: dependencies,
         waitsForTermination: true,
         assignee: node.assignee, status: .pending,
         priority: priorities[node.id, default: .medium].rawValue
       ))
     }
-    return TaskBoardSnapshot(version: 1, tasks: tasks)
+    return TaskBoardSnapshot(version: TaskBoardSnapshot.currentVersion, tasks: tasks)
   }
 
   init() {}
@@ -142,18 +145,23 @@ struct BoardState: Sendable {
     restoring snapshot: TaskBoardSnapshot, schema: TaskSchema, policy: SchemaMismatchPolicy,
     onFailure: (@Sendable (TaskRestorationFailure) -> Void)?
   ) throws {
-    guard snapshot.version == 1 else {
+    guard snapshot.version == 1 || snapshot.version == TaskBoardSnapshot.currentVersion else {
       throw TaskBoardError.unsupportedSnapshotVersion(snapshot.version)
     }
     // Validate structure before applying a policy that may discard unknown types.
-    var checked = TaskGraph<String, EncodedTask>()
+    var checked = TaskGraph<TaskKey, TaskBoardSnapshot.Record>()
     for item in snapshot.tasks {
+      // A slash in a legacy string was part of its identity, never a separator.
+      guard let key = snapshot.version == 1 ? TaskKey(item.key) : TaskKey(validating: item.key) else {
+        throw TaskBoardError.invalidSnapshotKey(item.id)
+      }
       try checked.insert(
-        id: item.id, key: item.key, work: item.task, dependencies: item.dependencies,
+        id: item.id, key: key, work: item, dependencies: item.dependencies,
         assignee: item.assignee, status: item.status)
     }
     var projection = Projection()
-    for item in snapshot.tasks {
+    for node in checked.nodes {
+      let item = node.work
       guard let dependencies = projection.unfinished(
         item.id, status: item.status, dependencies: item.dependencies
       ) else { continue }
@@ -173,7 +181,7 @@ struct BoardState: Sendable {
         }
       }
       try graph.insert(
-        id: item.id, key: item.key, work: task, dependencies: dependencies,
+        id: item.id, key: node.key, work: task, dependencies: dependencies,
         assignee: item.assignee)
       priorities[item.id] = TaskPriority(rawValue: item.priority)
     }

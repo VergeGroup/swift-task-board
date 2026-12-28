@@ -98,6 +98,7 @@ struct PersistenceTests {
     // Older writers stored terminal nodes and their original payloads.
     let data = try JSONEncoder().encode(source.snapshot())
     var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    json["version"] = 1
     var tasks = try #require(json["tasks"] as? [[String: Any]])
     for index in tasks.indices {
       // Older boards used false for explicit edges and true for submission waits.

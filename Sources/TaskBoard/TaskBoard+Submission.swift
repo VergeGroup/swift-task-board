@@ -8,7 +8,7 @@ extension TaskBoard {
   /// Restoring a snapshot creates a new attempt without the original handle.
   @discardableResult
   public func task<T: PersistentTask>(
-    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    id: TaskNodeID = TaskNodeID(), key: TaskKey, mode: Mode = .concurrent,
     priority: TaskPriority = .medium, assignee: RunnerID? = nil, task: T
   ) -> Task<Void, Error> {
     submit(id, key, mode, priority, assignee, .persistent(AnyPersistentTask(task)))
@@ -17,7 +17,7 @@ extension TaskBoard {
   /// Submits a transient value for the lifetime of this board.
   @discardableResult
   public func task<T: TransientTask>(
-    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    id: TaskNodeID = TaskNodeID(), key: TaskKey, mode: Mode = .concurrent,
     priority: TaskPriority = .medium, assignee: RunnerID? = nil, task: T
   ) -> Task<Void, Error> {
     submit(id, key, mode, priority, assignee, .transient(AnyTransientTask(task)))
@@ -26,7 +26,7 @@ extension TaskBoard {
   /// Submits erased work with its original dependencies and concurrency limit.
   @discardableResult
   public func task(
-    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    id: TaskNodeID = TaskNodeID(), key: TaskKey, mode: Mode = .concurrent,
     priority: TaskPriority = .medium, assignee: RunnerID? = nil, task: AnyTransientTask
   ) -> Task<Void, Error> {
     submit(id, key, mode, priority, assignee, .transient(task))
@@ -35,7 +35,7 @@ extension TaskBoard {
   /// Submits a closure that can inspect its task ID and runner.
   @discardableResult
   public func task<Value: Sendable>(
-    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    id: TaskNodeID = TaskNodeID(), key: TaskKey, mode: Mode = .concurrent,
     priority: TaskPriority = .medium, assignee: RunnerID? = nil,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (TaskExecutionContext<Void>) async throws -> Value
   ) -> Task<Value, Error> {
@@ -52,7 +52,7 @@ extension TaskBoard {
   /// Pass `id:` to identify this submission in the graph.
   @discardableResult
   public func task<Value: Sendable>(
-    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    id: TaskNodeID = TaskNodeID(), key: TaskKey, mode: Mode = .concurrent,
     priority: TaskPriority = .medium, assignee: RunnerID? = nil,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) () async throws -> Value
   ) -> Task<Value, Error> {
@@ -65,7 +65,7 @@ extension TaskBoard {
   /// Queues work immediately and waits for a runner that provides the requested type.
   @discardableResult
   public func task<D: Sendable, Value: Sendable>(
-    id: TaskNodeID = TaskNodeID(), key: String, mode: Mode = .concurrent,
+    id: TaskNodeID = TaskNodeID(), key: TaskKey, mode: Mode = .concurrent,
     priority: TaskPriority = .medium, assignee: RunnerID? = nil, dependencies: D.Type,
     @_inheritActorContext _ operation: @escaping @Sendable @isolated(any) (D) async throws -> Value
   ) -> Task<Value, Error> {
@@ -97,7 +97,7 @@ extension TaskBoard {
   /// Validate before reserving cancellation. A rejected replacement must
   /// leave the original registration and its handle untouched.
   private func submit<Value: Sendable>(
-    _ id: TaskNodeID, _ key: String, _ mode: Mode, _ priority: TaskPriority,
+    _ id: TaskNodeID, _ key: TaskKey, _ mode: Mode, _ priority: TaskPriority,
     _ assignee: RunnerID?, _ work: ExecutableTask
   ) -> Task<Value, Error> {
     do { try schema.validate(work) }
@@ -155,7 +155,7 @@ extension TaskBoard {
 
   /// Evaluate the mode once against the latest graph, including unsaved edits.
   private func admit(
-    _ id: TaskNodeID, _ key: String, _ mode: Mode, _ priority: TaskPriority,
+    _ id: TaskNodeID, _ key: TaskKey, _ mode: Mode, _ priority: TaskPriority,
     _ assignee: RunnerID?, _ work: ExecutableTask
   ) throws {
     var next = try editableState()
@@ -187,7 +187,7 @@ extension TaskBoard {
   ///
   /// Signals work submitted with `task` before returning, even during a save.
   @discardableResult
-  public func cancel(key: String) -> Task<Void, Error> {
+  public func cancel(key: TaskKey) -> Task<Void, Error> {
     cancel(target: .key(key))
   }
 
@@ -202,7 +202,7 @@ extension TaskBoard {
   /// the key and all-task conveniences can match a task before admission.
   private enum CancellationTarget: Sendable {
     case all
-    case key(String)
+    case key(TaskKey)
     case query(Query)
 
     var query: Query {

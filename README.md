@@ -52,6 +52,8 @@ For the full editor, try [TaskGraphBoard](Examples/TaskGraphBoard). Open the exa
 
 ## Installation
 
+**Upgrading from 3.x?** String overloads still work. Graph nodes and submission predicates now expose `TaskKey`. Version 4 reads existing snapshots, but version 3 cannot read snapshots saved by version 4. See the [4.0.0 changes](CHANGELOG.md#400-2026-12-29).
+
 **Upgrading from 2.x?** Replace `TaskBoard.insert` with `board.task`. Pass a fresh `TaskNodeID()` as `id:` when you need to address the node. See the [3.0.0 changes](CHANGELOG.md#300-2026-12-25) for cancellation and persistence behavior.
 
 **Upgrading from 1.x?** Review the [2.0.0 changes](CHANGELOG.md#200-2026-12-23) before opening a saved board. Tasks previously blocked by a failed predecessor can now run.
@@ -60,7 +62,7 @@ Use Swift 6.4 or later. The library targets macOS 13, iOS 16, tvOS 16, watchOS 1
 
 ```swift
 // Package dependencies
-.package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "3.0.0")
+.package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "4.0.0")
 ```
 
 Add the products to your target's dependencies.
@@ -127,6 +129,40 @@ The board evaluates queries and custom modes in queue order. Restored work recei
 The last three modes match the same string key by default. Supply a query to select other work, for example `.waitForExisting(query: .anyOf(.key("audio"), .key("cover")))`. A custom `TaskBoard.Mode` can count, cancel and wait for matches before calling `enqueue()`. The board applies this decision once. Later arrivals do not extend a wait.
 
 Use `assignee:` to reserve work and `try await board.complete(id, by: "editor")` to finish a ready task manually. A closure that returns a non-Void value must run to supply its result. Both people and automated runners use `RunnerID` from `TaskGraph`. The default runner accepts unreserved work with no runtime dependencies. Start with `TaskBoard(runners: [])` to control every assignment yourself.
+
+### Group work with TaskKey
+
+The board uses `TaskKey` for submissions, graph nodes and queries. A key groups work independently of graph edges. String literals and variables still work. Each string creates **one root component**, so `"recording/42"` and `TaskKey("recording").appending("42")` identify different groups.
+
+```swift
+import TaskBoard
+
+extension TaskKey {
+  static var recording: Self { "recording" }
+
+  static func recording(_ id: String) -> Self {
+    recording.appending(id)
+  }
+
+  static func upload(_ id: String) -> Self {
+    recording(id).appending("upload")
+  }
+}
+
+let board = TaskBoard(runners: [])
+let id = "42"
+let job = board.task(key: .upload(id), mode: .discardIfBusy) {}
+let busy = board.isRunning(key: .upload(id))
+try await board.flush()
+let count = board.count(query: .descendants(of: .recording(id)))
+try await board.cancel(query: .descendants(of: .recording)).value
+```
+
+The example pauses automatic execution with an empty runner list. `.descendants(of:)` selects children at any depth and excludes the supplied key itself. Use `.key(.upload(id))` for an exact match. Use `cancel(key:)` to signal a specific key synchronously. Query cancellation runs in queue order.
+
+`.type(Upload.self)` uses the persistent task's stable `typeID` as a root key. `.unique()` creates a fresh UUID-based key. Keep that value to address the same group again. Keys also work with `TaskGraph<TaskKey, Work>` and `GraphBoard<TaskKey, Work>`.
+
+**Migrating from 3.x** — `TaskBoard.Graph.Node.key` and `TaskBoard.Submission.key` now expose `TaskKey`. Use `TaskKey(name)` to compare with a string variable and `key.description` for display. Replace explicit `TaskGraph<String, ExecutableTask>` plan types with `TaskBoard.Graph`.
 
 ### What does a task inherit?
 
@@ -228,6 +264,8 @@ await board.unregister(runner.id)
 - `board.runnerStatus(runner.id)` returns `.active`, `.draining` or `nil`. Concurrent unregister calls wait for the same drain. Call from outside the runner's own tasks. A long-lived task can delay removal indefinitely. Registration returns `false` for a closed board or an active or draining ID. To change a runner's services, unregister it first.
 
 ## Resume from a checkpoint
+
+**Snapshot compatibility** — Version 1 keys load as literal roots, including any `/` or `~`. New snapshots use version 2 and store each key as one encoded string. Earlier releases cannot open version 2 snapshots. Back up existing data before upgrading if you need to roll back.
 
 ```swift
 import Foundation

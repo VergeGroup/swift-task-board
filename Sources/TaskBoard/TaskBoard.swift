@@ -15,7 +15,7 @@ import TaskGraph
 /// outstanding handles. Use `shutdown()` to join workers and confirm the final
 /// save. An operation that captures its board can extend the board's lifetime.
 public final class TaskBoard: Sendable {
-  public typealias Graph = TaskGraph<String, ExecutableTask>
+  public typealias Graph = TaskGraph<TaskKey, ExecutableTask>
   public typealias Query = Graph.Query
 
   let schema: TaskSchema
@@ -93,7 +93,7 @@ public final class TaskBoard: Sendable {
     runners: [TaskRunner] = [TaskBoard.standardRunner],
     onRestorationFailure: (@Sendable (TaskRestorationFailure) -> Void)? = nil
   ) async throws -> TaskBoard {
-    let snapshot = try await storage.load() ?? TaskBoardSnapshot(version: 1, tasks: [])
+    let snapshot = try await storage.load() ?? TaskBoardSnapshot(version: TaskBoardSnapshot.currentVersion, tasks: [])
     let board = try TaskBoard(
       restoring: snapshot, schema: schema, storage: storage,
       schemaMismatchPolicy: schemaMismatchPolicy, runners: runners,
@@ -124,7 +124,7 @@ public final class TaskBoard: Sendable {
   /// Use this for synchronous admission, such as disabling a button. Unlike `count`,
   /// it does not wait for a commit to include a submission or to exclude a cancelled
   /// handle. A submission stops counting before its handle returns the result.
-  public func isRunning(key: String) -> Bool {
+  public func isRunning(key: TaskKey) -> Bool {
     let (runtimes, board) = state.withLock { ($0.runtimes, $0.board) }
     return runtimes.values.contains { $0.queuedKey == key && !$0.isCancelled }
       || board.active(.key(key)).contains { runtimes[$0]?.isCancelled != true }

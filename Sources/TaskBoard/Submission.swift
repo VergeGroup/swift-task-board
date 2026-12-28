@@ -73,7 +73,7 @@ extension TaskBoard {
 
   /// A snapshot available to custom submission modes. Explicitly enqueue to accept.
   public struct Submission {
-    public let key: String
+    public let key: TaskKey
     public var sameKey: Query { .key(key) }
     let state: BoardState
     var dependencies: Set<TaskNodeID> = []
@@ -99,7 +99,7 @@ extension TaskBoard {
 }
 
 extension BoardState {
-  func activeKey(for id: TaskNodeID) -> String? {
+  func activeKey(for id: TaskNodeID) -> TaskKey? {
     cancelling.contains(id) ? nil : graph[id]?.key
   }
 

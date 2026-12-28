@@ -7,10 +7,10 @@ extension TaskBoard {
   /// Persistent work keeps a runtime through its final outcome write.
   enum TaskRuntime: Sendable {
     /// The graph cannot supply the key until the submission commits.
-    case queued(key: String, handle: TaskHandle)
+    case queued(key: TaskKey, handle: TaskHandle)
     /// A later board command has reserved cancellation. Apply the queued mode
     /// in FIFO order, but never start a worker for this submission.
-    case cancellationScheduled(key: String?, handle: TaskHandle)
+    case cancellationScheduled(key: TaskKey?, handle: TaskHandle)
     /// The graph owns the work. A stopped attempt also returns here.
     case waiting(TaskHandle)
     /// Keep the runner identity through the final write, even after graph removal.
@@ -28,7 +28,7 @@ extension TaskBoard {
       return worker
     }
 
-    var queuedKey: String? {
+    var queuedKey: TaskKey? {
       switch self {
       case .queued(let key, _): key
       case .cancellationScheduled(let key, _): key

@@ -63,7 +63,7 @@ private struct TaskBoardPreview: View {
       }
       ForEach(graph.nodes) { node in
         HStack {
-          Text(node.key)
+          Text(node.key.description)
           Spacer()
           switch node.status {
           case .pending where node.isReady && node.assignee == "You":
